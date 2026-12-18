@@ -53,6 +53,41 @@ def test_target_decider_sees_the_newest_frame():
     assert decide.await_args.kwargs["images"] == [newest]
 
 
+def test_final_voice_revision_drops_partial_click_and_replans():
+    brain, provider, backend, _ = make(['click 10 10\ndone "old"\n', 'done "revised"\n'], verify_done=False)
+    brain.task_from_partial = True
+    provider.first_token_s = 0.025
+
+    async def run():
+        pending = asyncio.create_task(brain.run("click the blue button"))
+        while not provider.calls:
+            await asyncio.sleep(0)
+        brain.add_utterance("do not click, just read")
+        return await pending
+
+    result = asyncio.run(asyncio.wait_for(run(), 3))
+    assert not backend.posted
+    assert result.summary == "revised"
+    assert "Task: do not click, just read" in provider.calls[-1]["messages"][-1].content
+
+
+def test_final_voice_before_run_replaces_the_partial_once():
+    brain, provider, _, _ = make('done "ok"\n', verify_done=False)
+    brain.task_from_partial = True
+    brain.add_utterance("read the label")
+    asyncio.run(brain.run("read"))
+    assert "Task: read the label" in provider.calls[0]["messages"][-1].content
+    assert not brain.task_from_partial
+
+
+def test_same_voice_final_does_not_interrupt():
+    brain, _, _, _ = make('done "ok"\n')
+    brain.task = "read"
+    brain.task_from_partial = True
+    brain.add_utterance(" read ")
+    assert not brain.interrupted.is_set()
+
+
 def test_commands_dispatch_while_model_is_still_streaming():
     script = "click 10 10\n" + "x" * 200 + '\ndone "ok"\n'
     brain, provider, backend, _ = make(script, delay=0.005)

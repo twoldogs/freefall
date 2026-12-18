@@ -472,6 +472,9 @@ class Brain:
         # when this changes while it types (Executor.user_event_count).
         self.takeovers = 0
         self.task_from_partial = False
+        self._early_final: str | None = None
+        self._voice_task_id: int | None = None
+        self._voice_revision = 0
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
@@ -559,9 +562,20 @@ class Brain:
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
         self.transcript.append(text)
-        if self.task_from_partial and getattr(self, "task", None):
+        if self.task_from_partial and text.strip():
             self.task_from_partial = False
+            if not getattr(self, "task", None):
+                # The voice callback can finish before the CLI resumes run().
+                self._early_final = text
+                return
             if text.strip() != self.task.strip():
+                # The previous stream and any queued assessments describe the
+                # partial. Reuse the dispatcher's existing interruption checks.
+                self._voice_revision += 1
+                self.interrupt("voice revision")
+                self._done_summary = None
+                if self._voice_task_id is not None:
+                    self.tasks.revise_partial(self._voice_task_id, self.task, text)
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self.task = text
 
@@ -2240,11 +2254,16 @@ class Brain:
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
     async def _run(self, task: str) -> RunResult:
+        task = self._early_final or task
+        self._early_final = None
+        self._voice_task_id = None
         self.task = task
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
-                self.tasks.add(task, activate=True)
+                created = self.tasks.add(task, activate=True)
+                if self.task_from_partial:
+                    self._voice_task_id = created.id
             else:
                 # Another CLI job may have taken and released the active slot.
                 self.tasks.activate(self.note_task_id)
@@ -2304,6 +2323,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            revision = self._voice_revision
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -2312,7 +2332,7 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                if revision == self._voice_revision and p is not None and p >= self.cfg.early_done_threshold:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
@@ -2355,6 +2375,9 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            if revision != self._voice_revision:
+                self._done_summary = None
+                continue
             if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.

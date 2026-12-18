@@ -80,6 +80,14 @@ class TaskStore:
         self.log("task_add", title, cur.lastrowid)
         return Task(cur.lastrowid, title, status)
 
+    def revise_partial(self, task_id: int, previous: str, final: str) -> None:
+        """Revise only the still-active task created by this voice run."""
+        self.db.execute(
+            "UPDATE tasks SET title=?, updated=? WHERE id=? AND status='active' AND title=?",
+            (final, time.time(), task_id, previous),
+        )
+        self.db.commit()
+
     def _deactivate(self) -> None:
         self.db.execute("UPDATE tasks SET status='queued', updated=? WHERE status='active'", (time.time(),))
 

@@ -75,6 +75,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+windows-uia = ["comtypes==1.5.0; sys_platform == 'win32'"]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
@@ -101,6 +102,7 @@ dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", 
 
 [project.scripts]
 freefall = "freefall.cli:main"
+freefall-desktop = "freefall.windows_desktop:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
