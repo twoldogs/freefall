@@ -3,19 +3,16 @@
 from contextlib import closing
 
 from freefall import cli
-from freefall.act.quartz import DryRunBackend
 from freefall.brain import loop
 from freefall.providers.fake import FakeProvider
 from freefall.safety.acting import AgentActing
 from freefall.tasks import TaskStore
-from test_cli_task_history import run_request
-from test_voice_local import _fake_capture
+from test_cli_task_history import fake_live_desktop, run_request
 
 
 def test_a_refused_second_task_of_a_list_touches_nothing(monkeypatch, tmp_path, capsys):
     run_request(monkeypatch, tmp_path, "job b", 'note "b try"\n', max_turns=1)  # #1 unfinished
-    _fake_capture(monkeypatch)
-    monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: DryRunBackend())
+    fake_live_desktop(monkeypatch)
     planner = FakeProvider(script=['done "a ok"\n', 'done "b ok"\n'])
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
     real = loop.acting
@@ -33,7 +30,7 @@ def test_a_refused_second_task_of_a_list_touches_nothing(monkeypatch, tmp_path, 
     )
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
     capsys.readouterr()
-    code = cli.main(["run", "--live", "--yes-live", "--no-tap", "--text", "job a", "--text", "job b"])
+    code = cli.main(["run", "--live", "--yes-live", "--text", "job a", "--text", "job b"])
     cap = capsys.readouterr()
     assert code == 2 and "Another Freefall agent is acting" in cap.err
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:

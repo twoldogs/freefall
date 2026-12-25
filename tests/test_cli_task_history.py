@@ -167,13 +167,22 @@ def test_the_prompt_says_the_tasks_block_is_context_not_the_task():
         assert word in line
 
 
+def fake_live_desktop(monkeypatch):
+    # Live Windows runs require a monitor. Exercise that path without installing
+    # OS hooks, capturing a real window or injecting any input.
+    _fake_capture(monkeypatch)
+    monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: DryRunBackend())
+    monkeypatch.setattr("freefall.act.focus.make_front_app", lambda: None)
+    monkeypatch.setattr("freefall.act.interrupt.UserInputMonitor.start", lambda self: self)
+    monkeypatch.setattr("freefall.act.interrupt.UserInputMonitor.stop", lambda self: None)
+
+
 def run_live_with_a_second_run_during_it(monkeypatch, tmp_path, second_args):
     """A live CLI run of "same job"; while it waits for its first model reply, a second
     `cli.main(second_args)` starts in a thread of its own, as another process would.
     Returns the second run's exit code and the task rows it left behind, read before
     the first run goes on. Nothing real is injected: the input backend only records."""
-    _fake_capture(monkeypatch)
-    monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: DryRunBackend())
+    fake_live_desktop(monkeypatch)
     seen = []
 
     class DuringFirstReply(FakeProvider):
@@ -201,7 +210,7 @@ def run_live_with_a_second_run_during_it(monkeypatch, tmp_path, second_args):
         max_turns=3,
     )
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    assert cli.main(["run", "--live", "--yes-live", "--text", "same job", "--no-tap"]) == 0
+    assert cli.main(["run", "--live", "--yes-live", "--text", "same job"]) == 0
     [(code, rows)] = seen
     return code[0], rows
 
@@ -210,7 +219,7 @@ def test_a_second_live_run_of_the_same_text_while_the_first_acts_leaves_its_task
     # Public #3034 review: the second run is refused by the acting lock and must have
     # touched nothing, neither the acting run's task nor a row of its own.
     code, rows = run_live_with_a_second_run_during_it(
-        monkeypatch, tmp_path, ["run", "--live", "--yes-live", "--text", "same job", "--no-tap"]
+        monkeypatch, tmp_path, ["run", "--live", "--yes-live", "--text", "same job"]
     )
     assert code == 2 and rows == [(1, "active")]
 
