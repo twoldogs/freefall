@@ -1,4 +1,5 @@
 """Latest-frame scheduling for the Windows reaction lab. No system input authority."""
+
 from __future__ import annotations
 
 import asyncio
@@ -22,9 +23,11 @@ from .prompt import build_context, system_prompt
 
 MODEL = os.environ.get("FREEFALL_VLLM_MODEL", "qwen4-35b-a3b-fp8")
 _local = Path(__file__).resolve().parents[3] / ".env.freefall-windows"
-URL = (os.environ.get("FREEFALL_VLLM_URL") or
-       (dotenv_values(_local, interpolate=False).get("FREEFALL_VLLM_URL") if _local.is_file() else None) or
-       "http://127.0.0.1:8000/v1")
+URL = (
+    os.environ.get("FREEFALL_VLLM_URL")
+    or (dotenv_values(_local, interpolate=False).get("FREEFALL_VLLM_URL") if _local.is_file() else None)
+    or "http://127.0.0.1:8000/v1"
+)
 COLORS = {"蓝色": (18, 98, 249), "橙色": (242, 113, 32)}
 PALETTE = {(255, 255, 255), (226, 228, 232), *COLORS.values()}
 
@@ -124,8 +127,9 @@ async def locate(api: httpx.AsyncClient, frame: Frame, ticket: Ticket):
     uri = "data:image/png;base64," + base64.b64encode(frame.meta["png"]).decode("ascii")
     if ticket.retry:
         task = f"请单击画面里唯一的{ticket.target}方块正中心，只输出一次点击指令。"
-        q = build_context(task=task, frame=frame, turn=1, max_turns=1, held="", confirmed=[], feedback=[],
-                          space="norm1000")
+        q = build_context(
+            task=task, frame=frame, turn=1, max_turns=1, held="", confirmed=[], feedback=[], space="norm1000"
+        )
         system = system_prompt("norm1000", platform="windows", language="zh")
         body = build_payload(MODEL, [Message("system", system), Message("user", q)], [frame], 384)
         body["messages"][-1]["content"][0]["image_url"]["url"] = uri
@@ -133,9 +137,14 @@ async def locate(api: httpx.AsyncClient, frame: Frame, ticket: Ticket):
     else:
         q = f"只输出{ticket.target}方块中心的归一化坐标 (x,y)，左上角 (0,0)，右下角 (1000,1000)。不加文字。"
         parts = [{"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": q}]
-        body = dict(model=MODEL, messages=[{"role": "user", "content": parts}], temperature=0,
-                    reasoning_effort="none", max_tokens=20,
-                    structured_outputs={"regex": r"\([1-9][0-9]{1,2},[1-9][0-9]{1,2}\)"})
+        body = dict(
+            model=MODEL,
+            messages=[{"role": "user", "content": parts}],
+            temperature=0,
+            reasoning_effort="none",
+            max_tokens=20,
+            structured_outputs={"regex": r"\([1-9][0-9]{1,2},[1-9][0-9]{1,2}\)"},
+        )
     body.pop("stream_options", None)
     body["stream"] = False
     async with asyncio.timeout(10):

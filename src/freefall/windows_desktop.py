@@ -1,4 +1,5 @@
 """Opt-in Windows read-only desktop runner for a trusted app and model host."""
+
 from __future__ import annotations
 
 import argparse
@@ -12,13 +13,18 @@ def main():
     parser.add_argument("goal", help="Quote arbitrary search terms in your request.")
     transport = parser.add_mutually_exclusive_group(required=True)
     transport.add_argument("--api", help="Trusted OpenAI-compatible vLLM URL ending in /v1")
-    transport.add_argument("--codex-terra", action="store_true",
-                           help="Send the goal, granted screenshots and control names to GPT-6.1 Terra via Codex")
+    transport.add_argument(
+        "--codex-terra",
+        action="store_true",
+        help="Send the goal, granted screenshots and control names to GPT-6.1 Terra via Codex",
+    )
     parser.add_argument("--model", help="Required with --api")
     targets = parser.add_mutually_exclusive_group(required=True)
     targets.add_argument("--window", help="Exact foreground title. Switch to it during the countdown.")
     targets.add_argument("--file", action="append", type=Path, help="Attach a trusted local document. Repeatable.")
-    parser.add_argument("--document", action="store_true", help="Restrict the window to the foreground browser document.")
+    parser.add_argument(
+        "--document", action="store_true", help="Restrict the window to the foreground browser document."
+    )
     parser.add_argument("--child-class", help="Only capture this unique visible child window of the opened document.")
     parser.add_argument("--region", type=int, nargs=4, metavar=("L", "T", "R", "B"), help="Local capture bounds.")
     parser.add_argument("--delay", type=float, default=4, help="Seconds to switch to the target window.")
@@ -29,6 +35,7 @@ def main():
     if args.document and not args.window or args.window and (args.child_class or args.region):
         parser.error("Use --document with --window. Use child and region restrictions with --file.")
     from ._win32 import ensure_dpi_aware
+
     ensure_dpi_aware()
     import win32gui as gui
 
@@ -42,6 +49,7 @@ def main():
         args.trace.mkdir(parents=True, exist_ok=False)
     if args.codex_terra:
         from .brain.codex_desktop import CodexDesktop
+
         transport_client = CodexDesktop()
     else:
         transport_client = VllmControls(args.api, args.model)
@@ -63,7 +71,7 @@ def main():
             else:
                 window = agent.open_document(grants, child_class=args.child_class, region=args.region)
                 for _ in range(4):
-                    time.sleep(.12)
+                    time.sleep(0.12)
                     frame = window.capture()
                     if agent.read(frame, window.current, context=agent.history[-1]):
                         if frame.tobytes() == window.capture().tobytes():
@@ -80,7 +88,9 @@ def main():
             raise
         finally:
             if args.trace:
-                (args.trace / "run.json").write_text(json.dumps(agent.log, ensure_ascii=False, indent=2), encoding="utf8")
+                (args.trace / "run.json").write_text(
+                    json.dumps(agent.log, ensure_ascii=False, indent=2), encoding="utf8"
+                )
 
 
 if __name__ == "__main__":

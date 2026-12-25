@@ -1,4 +1,5 @@
 """Adapt the opt-in Codex visual transport to Freefall's read-only desktop protocol."""
+
 from .codex_vision import CodexVision
 from .vllm_controls import control_payload
 
@@ -16,7 +17,7 @@ class CodexDesktop(CodexVision):
         url = image["image_url"]["url"]
         if text["type"] != "text" or not url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
             raise ValueError("Expected an inline screenshot and a text prompt")
-        return instruction, [{"type":"image", "url":url}, {"type":"text", "text":text["text"]}]
+        return instruction, [{"type": "image", "url": url}, {"type": "text", "text": text["text"]}]
 
     def infer(self, path, body):
         if path != "controls":

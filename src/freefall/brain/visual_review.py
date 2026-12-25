@@ -4,6 +4,7 @@ The observer receives neither the proposed action nor the actor's assertions.
 The caller provides the capture and inference functions, and retains all input
 permissions. Never use task evaluators as observers.
 """
+
 from __future__ import annotations
 
 
@@ -18,9 +19,12 @@ def review_loop(log, plan, apply, inspect, *, budget=10, screen_id=None):
             log["outcome"] = "stop"
             return
         # Stop before firing the same failed correction a third time.
-        if (len(history) >= 2 and history[-1]["plan"] == history[-2]["plan"] == command
-                and history[-1].get("view") == history[-2].get("view")
-                and all(a["review"] == "FIX" for a in history[-2:])):
+        if (
+            len(history) >= 2
+            and history[-1]["plan"] == history[-2]["plan"] == command
+            and history[-1].get("view") == history[-2].get("view")
+            and all(a["review"] == "FIX" for a in history[-2:])
+        ):
             log["outcome"] = "cycle"
             return
         history.append(row)

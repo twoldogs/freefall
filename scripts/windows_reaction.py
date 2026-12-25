@@ -1,4 +1,5 @@
 """Windows reaction demo. Only this process's synthetic Tk board is ever sent or clicked."""
+
 from __future__ import annotations
 
 import argparse
@@ -95,20 +96,40 @@ class Lab:
         side = self.size // 16
         for j in range(256):
             x, y = j % 16 * side, j // 16 * side
-            self.squares.append(self.canvas.create_rectangle(x+1, y+1, x+side-1, y+side-1, fill="#e2e4e8", outline=""))
+            self.squares.append(
+                self.canvas.create_rectangle(x + 1, y + 1, x + side - 1, y + side - 1, fill="#e2e4e8", outline="")
+            )
         panel = tk.Frame(root, width=310, height=self.size, bg=PALE)
         panel.pack(side="right", fill="y", padx=20, pady=16)
         panel.pack_propagate(False)
 
         def label(text, sz=10, color=MUTED, *, var=None, bold=False, pad=2):
-            tk.Label(panel, text=text, textvariable=self.stats.get(var), bg=PALE, fg=color,
-                     font=("Microsoft YaHei UI", sz, "bold" if bold else "normal"), justify="left",
-                     wraplength=296, anchor="w").pack(fill="x", pady=pad)
+            tk.Label(
+                panel,
+                text=text,
+                textvariable=self.stats.get(var),
+                bg=PALE,
+                fg=color,
+                font=("Microsoft YaHei UI", sz, "bold" if bold else "normal"),
+                justify="left",
+                wraplength=296,
+                anchor="w",
+            ).pack(fill="x", pady=pad)
 
         def btn(parent, title, command, color, **pack):
-            b = tk.Button(parent, text=title, command=command, font=("Microsoft YaHei UI", 11, "bold"),
-                          fg="white", activeforeground="white", bg=color, activebackground=color,
-                          bd=0, cursor="hand2", pady=8)
+            b = tk.Button(
+                parent,
+                text=title,
+                command=command,
+                font=("Microsoft YaHei UI", 11, "bold"),
+                fg="white",
+                activeforeground="white",
+                bg=color,
+                activebackground=color,
+                bd=0,
+                cursor="hand2",
+                pady=8,
+            )
             b.pack(**pack)
             return b
 
@@ -126,8 +147,9 @@ class Lab:
         row.pack(fill="x", pady=4)
         self.buttons = {}
         for t, key, color in [("蓝色", "B", "#2454b4"), ("橙色", "O", "#b7490e")]:
-            self.buttons[t] = btn(row, f"点{t}  {key}", lambda x=t: self.steer(x), color,
-                                  side="left", fill="x", expand=True, padx=1)
+            self.buttons[t] = btn(
+                row, f"点{t}  {key}", lambda x=t: self.steer(x), color, side="left", fill="x", expand=True, padx=1
+            )
         self.stop_btn = btn(panel, "立即停止  Esc", lambda: self.stop("已停止"), DARK, fill="x", pady=4)
         label("换颜色后，旧指令自动作废。", 10, MUTED, pad=6)
         label("", 10, INK, var="line")
@@ -144,7 +166,7 @@ class Lab:
         self.root.update_idletasks()
 
     def log(self, event, **data):
-        self.events.append(dict(event=event, ms=round((now()-self.started)*1000, 2), **data))
+        self.events.append(dict(event=event, ms=round((now() - self.started) * 1000, 2), **data))
 
     def start(self):
         if self.state.active:
@@ -192,7 +214,7 @@ class Lab:
     def refresh(self):
         if self.state.active:
             self.stats["state"].set("运行中   /   点击" + self.last_target)
-        self.stats["elapsed"].set(f"剩余 {max(0, self.deadline-now()):.1f} 秒   ·   已发 {self.sent} 次请求")
+        self.stats["elapsed"].set(f"剩余 {max(0, self.deadline - now()):.1f} 秒   ·   已发 {self.sent} 次请求")
         self.stats["hits"].set(f"命中 {len(self.latencies)}    误点 {self.errors}    跳过 {self.skipped}")
         avg = statistics.mean(self.latencies) if self.latencies else None
         self.stats["mean"].set(f"{avg:.0f} ms" if avg is not None else "—")
@@ -220,14 +242,22 @@ class Lab:
         self.dispatch = None
         j = event.x * 16 // self.size + 16 * (event.y * 16 // self.size)
         valid = j == self.locations[self.state.target] and ticket.epoch == self.state.epoch
-        elapsed = round((now()-self.born)*1000, 2)
-        self.log("click", ok=valid, xy=[event.x, event.y], epoch=ticket.epoch, frame=ticket.seq,
-                 goal=self.state.target, cell=j, elapsed=elapsed)
+        elapsed = round((now() - self.born) * 1000, 2)
+        self.log(
+            "click",
+            ok=valid,
+            xy=[event.x, event.y],
+            epoch=ticket.epoch,
+            frame=ticket.seq,
+            goal=self.state.target,
+            cell=j,
+            elapsed=elapsed,
+        )
         if valid:
             self.latencies.append(elapsed)
         else:
             self.errors += 1
-        self.stats["latest"].set(f"最近 {elapsed:.0f} ms   ·   {j//16+1} 行 {j%16+1} 列")
+        self.stats["latest"].set(f"最近 {elapsed:.0f} ms   ·   {j // 16 + 1} 行 {j % 16 + 1} 列")
         self.draw()
 
     def poll(self, api, jobs):
@@ -238,7 +268,7 @@ class Lab:
             self.stop("窗口已最小化")
             return
         if now() >= self.next_obs:
-            self.next_obs = now() + 1/15
+            self.next_obs = now() + 1 / 15
             self.captures += 1
             if self.state.observe(capture(self.canvas, self.size)):
                 self.invalidate()
@@ -271,8 +301,14 @@ class Lab:
             frame = self.state.frames.newest()
             self.sent += 1
             self.sent_at = now()
-            self.log("send", epoch=ticket.epoch, frame=ticket.seq, retry=ticket.retry,
-                     target=ticket.target, size=len(frame.meta["png"]))
+            self.log(
+                "send",
+                epoch=ticket.epoch,
+                frame=ticket.seq,
+                retry=ticket.retry,
+                target=ticket.target,
+                size=len(frame.meta["png"]),
+            )
             task = asyncio.create_task(locate(api, frame, ticket))
             jobs.add(task)
             task.add_done_callback(jobs.discard)
@@ -280,11 +316,22 @@ class Lab:
 
     def report(self):
         ls = self.latencies
-        return dict(model=MODEL, size=self.size, seconds=self.options.seconds, seed=self.options.seed,
-                    hits=len(ls), wrong=self.errors, skipped=self.skipped, retries=self.retries,
-                    sent=self.sent, frames=self.captures, mean_ms=round(statistics.mean(ls), 2) if ls else None,
-                    median_ms=round(statistics.median(ls), 2) if ls else None, max_ms=max(ls, default=None),
-                    events=self.events)
+        return dict(
+            model=MODEL,
+            size=self.size,
+            seconds=self.options.seconds,
+            seed=self.options.seed,
+            hits=len(ls),
+            wrong=self.errors,
+            skipped=self.skipped,
+            retries=self.retries,
+            sent=self.sent,
+            frames=self.captures,
+            mean_ms=round(statistics.mean(ls), 2) if ls else None,
+            median_ms=round(statistics.median(ls), 2) if ls else None,
+            max_ms=max(ls, default=None),
+            events=self.events,
+        )
 
 
 async def run(args):
@@ -315,24 +362,24 @@ async def run(args):
                         lab.stats["line"].set(f"请检查 98 模型连接或窗口。{type(exc).__name__} · {str(exc)[:50]}")
                     if now() >= next_ui:
                         lab.refresh()
-                        next_ui = now() + .1
+                        next_ui = now() + 0.1
                 if args.check and step < 4:
                     t = now() - lab.started
-                    if step == 0 and t > .09 and lab.pending:
+                    if step == 0 and t > 0.09 and lab.pending:
                         lab.buttons["橙色"].invoke()
                         step = 1
-                    elif step == 1 and lab.latencies and lab.pending and now() - lab.sent_at > .06:
+                    elif step == 1 and lab.latencies and lab.pending and now() - lab.sent_at > 0.06:
                         lab.draw()  # change while a request is in flight
                         step = 2
-                    elif step == 2 and len(lab.latencies) >= 2 and lab.pending and now() - lab.sent_at > .06:
+                    elif step == 2 and len(lab.latencies) >= 2 and lab.pending and now() - lab.sent_at > 0.06:
                         lab.stop_btn.invoke()
                         controls = lab.events
                         cutoff = now()
                         step = 3
-                    elif step == 3 and now()-cutoff >= .5:
+                    elif step == 3 and now() - cutoff >= 0.5:
                         assert not lab.state.active and not lab.pending and controls[-1]["event"] == "stop"
-                        assert not lab.errors and all(e["goal"]=="橙色" for e in controls if e["event"]=="click")
-                        assert sum(e["event"]=="invalidate" for e in controls)>=3
+                        assert not lab.errors and all(e["goal"] == "橙色" for e in controls if e["event"] == "click")
+                        assert sum(e["event"] == "invalidate" for e in controls) >= 3
                         lab.buttons["蓝色"].invoke()
                         lab.start_btn.invoke()
                         step = 4
@@ -341,13 +388,13 @@ async def run(args):
                         raise RuntimeError("control checks did not complete")
                     data = lab.report()
                     data["control_events"] = controls
-                    print({k:v for k,v in data.items() if k not in ("events","control_events")}, flush=True)
+                    print({k: v for k, v in data.items() if k not in ("events", "control_events")}, flush=True)
                     if args.output:
                         with args.output.open("x", encoding="utf8") as f:
                             json.dump(data, f, indent=2, ensure_ascii=False)
                     exitcode = int(not data["hits"] or data["wrong"] or data["events"][-1]["reason"] != "本轮结束")
                     break
-                await asyncio.sleep(0 if lab.state.active and lab.next_obs == 0 else .004)
+                await asyncio.sleep(0 if lab.state.active and lab.next_obs == 0 else 0.004)
         finally:
             lab.close()
             for task in jobs:

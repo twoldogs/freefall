@@ -3,6 +3,7 @@
 Each call uses an empty, ephemeral context. Only the given PNG, visual policy and
 user text go into the turn. No CLI tools are needed to drive the application.
 """
+
 from __future__ import annotations
 
 import json
@@ -36,22 +37,41 @@ class CodexVision:
             raise RuntimeError("Codex CLI unavailable")
         cfg = Path(os.getenv("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
         settings = tomllib.loads(cfg.read_text(encoding="utf8")) if cfg.exists() else {}
-        args = [self.executable, "app-server", "--stdio", "-c", "features.apps=false",
-                "-c", "features.multi_agent=false", "-c", 'web_search="disabled"']
+        args = [
+            self.executable,
+            "app-server",
+            "--stdio",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            'web_search="disabled"',
+        ]
         for name in settings.get("mcp_servers", {}):
             if not re.fullmatch("[a-zA-Z0-9_-]+", name):
                 raise RuntimeError("Cannot isolate configured MCP server")
             args.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         self.work = tempfile.TemporaryDirectory(prefix="freefall-vision-")
         try:
-            self.process = subprocess.Popen(args, cwd=self.work.name, stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.process = subprocess.Popen(
+                args,
+                cwd=self.work.name,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             self.reader = threading.Thread(target=self._read, daemon=True)
             self.reader.start()
             self.deadline = time.monotonic() + 25
-            self._rpc("initialize", {"clientInfo": {"name": "freefall_visual", "version": "1.0"},
-                                    "capabilities": {"experimentalApi": True}})
+            self._rpc(
+                "initialize",
+                {
+                    "clientInfo": {"name": "freefall_visual", "version": "1.0"},
+                    "capabilities": {"experimentalApi": True},
+                },
+            )
             self._write({"method": "initialized", "params": {}})
             return self
         except BaseException:
@@ -128,17 +148,29 @@ class CodexVision:
         begin = time.monotonic()
         initial_reconnects = self.reconnects
         self.deadline = begin + self.timeout
-        response = self._rpc("thread/start", {
-            "model": self.model, "allowProviderModelFallback": False, "config": {"model_reasoning_effort": self.effort},
-            "cwd": self.work.name, "ephemeral": True, "environments": [], "dynamicTools": [],
-            "approvalPolicy": "never", "useSearchMcp": False, "developerInstructions": "",
-            "baseInstructions": "Only produce the exact requested plain text protocol. No tools, files or markdown fences.\n" + instruction,
-        })
+        response = self._rpc(
+            "thread/start",
+            {
+                "model": self.model,
+                "allowProviderModelFallback": False,
+                "config": {"model_reasoning_effort": self.effort},
+                "cwd": self.work.name,
+                "ephemeral": True,
+                "environments": [],
+                "dynamicTools": [],
+                "approvalPolicy": "never",
+                "useSearchMcp": False,
+                "developerInstructions": "",
+                "baseInstructions": "Only produce the exact requested plain text protocol. No tools, files or markdown fences.\n"
+                + instruction,
+            },
+        )
         if (response["model"], response["reasoningEffort"]) != (self.model, self.effort):
             raise RuntimeError("Unexpected model or reasoning level")
         thread = response["thread"]["id"]
-        turn = self._rpc("turn/start", dict(threadId=thread, model=self.model, effort=self.effort,
-                                           environments=[], input=parts))["turn"]["id"]
+        turn = self._rpc(
+            "turn/start", dict(threadId=thread, model=self.model, effort=self.effort, environments=[], input=parts)
+        )["turn"]["id"]
         usage, answer = {}, None
         while True:
             event = self._event()
@@ -158,9 +190,17 @@ class CodexVision:
         self._rpc("thread/unsubscribe", {"threadId": thread})
         if self.cancel.is_set():
             raise RuntimeError("Stale Codex answer")
-        self.records.append(dict(frame=self.last, model=response["model"], provider=response["modelProvider"],
-                                 effort=self.effort, request=turn, reconnects=self.reconnects-initial_reconnects,
-                                 ms=round((time.monotonic()-begin)*1000)))
+        self.records.append(
+            dict(
+                frame=self.last,
+                model=response["model"],
+                provider=response["modelProvider"],
+                effort=self.effort,
+                request=turn,
+                reconnects=self.reconnects - initial_reconnects,
+                ms=round((time.monotonic() - begin) * 1000),
+            )
+        )
         return dict(frame=self.last, id=turn, usage=usage, choices=[{"message": {"content": answer}}])
 
     def invalidate(self, session, through):

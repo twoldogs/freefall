@@ -1,4 +1,5 @@
 """Run the Windows desktop agent directly from a source checkout."""
+
 import sys
 from pathlib import Path
 

@@ -1,4 +1,5 @@
 """The actor's confidence and key delivery are not proof of success."""
+
 import unittest
 from freefall.brain.visual_review import review_loop
 
@@ -9,16 +10,20 @@ class ReviewTests(unittest.TestCase):
         self.inputs = []
         plans = iter(plans)
         reviews = iter(reviews)
+
         def plan(history):
             self.inputs.append(str(history))
             self.events.append("plan")
             return next(plans)
+
         def apply(cmd):
             self.events.append(cmd)
             return [[cmd, "blocked: focus" if cmd == "invalid" else "key"]]
+
         def inspect():
             self.events.append("inspect")
             return next(reviews)
+
         log = {}
         review_loop(log, plan, apply, inspect, budget=budget)
         return log
@@ -46,15 +51,19 @@ class ReviewTests(unittest.TestCase):
         self.assertLess(self.events.count("bad"), 4)
 
     def test_cannot_talk_a_failed_edit_into_passing(self):
-        log = self.run_case(["edit", "DONE", "WAIT", "DONE"],
-                            ["Wrong unit\nFIX"] + ["Looks good\nPASS"] * 3, budget=4)
+        log = self.run_case(["edit", "DONE", "WAIT", "DONE"], ["Wrong unit\nFIX"] + ["Looks good\nPASS"] * 3, budget=4)
         self.assertNotEqual(log["outcome"], "done")
 
     def test_navigation_progress_is_not_a_cycle(self):
         log = {}
         frames = iter(["view-a", "view-b", "view-c"])
         reviews = iter(["Not there yet\nFIX"] * 2 + ["Correct selection\nPASS"])
-        review_loop(log, lambda history: "down", lambda cmd: [[cmd, "key"]],
-                    lambda: next(reviews), screen_id=lambda: next(frames))
+        review_loop(
+            log,
+            lambda history: "down",
+            lambda cmd: [[cmd, "key"]],
+            lambda: next(reviews),
+            screen_id=lambda: next(frames),
+        )
         self.assertEqual(log["outcome"], "done")
         self.assertEqual(len(log["actions"]), 3)

@@ -3,6 +3,7 @@
 The caller owns the test window and supplies a point/focus veto. This adapter has
 no arbitrary command, shell, hotkey, clipboard or cross-window action path.
 """
+
 import ctypes
 import re
 import time
@@ -37,8 +38,8 @@ class EdgeSurface:
         def visit(child, unused):
             if gui.GetClassName(child) == "Chrome_RenderWidgetHostHWND" and gui.IsWindowVisible(child):
                 x, y, r, b = gui.GetWindowRect(child)
-                seen.append((r-x, b-y))
-                if (r-x, b-y) == dimensions:
+                seen.append((r - x, b - y))
+                if (r - x, b - y) == dimensions:
                     candidates.append(child)
             return True
 
@@ -48,12 +49,16 @@ class EdgeSurface:
         return candidates[0]
 
     def current(self):
-        if not (gui.GetForegroundWindow() == self.window and gui.IsWindowVisible(self.widget)
-                and not gui.IsIconic(self.window) and gui.IsChild(self.window, self.widget)
-                and gui.GetWindowText(self.window).startswith(self.title)
-                and gui.GetClassName(self.window) == "Chrome_WidgetWin_1"
-                and win32process.GetWindowThreadProcessId(self.window)[1] == self.pid
-                and gui.GetWindowRect(self.widget) == self.rect):
+        if not (
+            gui.GetForegroundWindow() == self.window
+            and gui.IsWindowVisible(self.widget)
+            and not gui.IsIconic(self.window)
+            and gui.IsChild(self.window, self.widget)
+            and gui.GetWindowText(self.window).startswith(self.title)
+            and gui.GetClassName(self.window) == "Chrome_WidgetWin_1"
+            and win32process.GetWindowThreadProcessId(self.window)[1] == self.pid
+            and gui.GetWindowRect(self.widget) == self.rect
+        ):
             raise Refused("target changed, moved or lost focus")
         if any(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 16, 17, 18, 27)):
             raise Refused("user control detected")
@@ -74,7 +79,7 @@ class EdgeSurface:
     def click(self, point, allowed):
         x, y = point
         left, top, right, bottom = self.current()
-        if not (0 <= x < right-left and 0 <= y < bottom-top and allowed(x, y)):
+        if not (0 <= x < right - left and 0 <= y < bottom - top and allowed(x, y)):
             raise Refused("point outside read-only controls")
         gx, gy = left + x, top + y
         self.current()
@@ -82,13 +87,13 @@ class EdgeSurface:
         if owner != self.window and not gui.IsChild(self.window, owner):
             raise Refused("point covered")
         self.backend.post(OSEvent("mouse_move", gx, gy))
-        time.sleep(.03)
+        time.sleep(0.03)
         # Quantizing SendInput's 16-bit absolute coordinates can land just
         # inside the adjacent pixel. Re-veto the actual landing point and
         # require it to remain stationary through the final check.
         ax, ay = gui.GetCursorPos()
-        if max(abs(ax-gx), abs(ay-gy)) > 1:
-            raise Refused(f"pointer left requested point by {ax-gx},{ay-gy}")
+        if max(abs(ax - gx), abs(ay - gy)) > 1:
+            raise Refused(f"pointer left requested point by {ax - gx},{ay - gy}")
         self.last_cursor = (ax, ay)
         gx, gy = ax, ay
         x, y = ax - left, ay - top
