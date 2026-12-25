@@ -11,8 +11,9 @@ the user's own configuration instead of taking the caller's word:
 - the specs the user lists in `allowed_providers` / `allowed_deciders`
   (user config or environment only: a cloned repo's config cannot add any,
   config.CWD_CONFIG_UNTRUSTED). An entry without a model (`openrouter`)
-  allows any model of that vendor, and `*` allows any spec (the user opts
-  out of the check);
+  allows any model of that vendor except an Ollama cloud tag, which passes
+  only on its exact entry (`ollama:gemma4:cloud`); `*` allows any spec (the
+  user opts out of the check);
 - local ones that send nothing off this computer: the offline deciders, the
   scripted `fake` provider, and self-hosted servers (Ollama, LM Studio,
   vLLM, OpenAI-compatible, Nemotron) whose configured address is loopback.
@@ -47,7 +48,11 @@ def _loopback_server(cfg: Config, vendor: str) -> bool:
 
 
 def is_local(kind: str, spec: str, cfg: Config) -> bool:
-    """True when `spec` keeps everything on this computer."""
+    """True when `spec` keeps everything on this computer. An Ollama cloud tag
+    never does, whatever server answers it: a caller may then pick it only
+    when the user configured it (check)."""
+    if _ollama_cloud(spec):
+        return False
     vendor, rest = split_spec(spec)
     if kind == "decider":
         if vendor in OFFLINE_DECIDERS:
@@ -77,6 +82,45 @@ def stt_is_local(spec: str, cfg: Config) -> bool:
     return vendor == "openai-compatible" and _loopback_server(cfg, vendor)
 
 
+def _pointer_is_local(cfg: Config) -> bool:
+    """The pointer lane is off, or its server is on this computer."""
+    from ..point import pointer_url
+
+    if not cfg.pointer or cfg.pointer.strip().lower() in ("off", "none"):
+        return True
+    try:
+        return _is_loopback(urlsplit(pointer_url(cfg.pointer, cfg)).hostname)
+    except Exception:  # anything unclear is remote; never break session.created
+        return False
+
+
+def _ollama_cloud(spec: str) -> bool:
+    """An Ollama cloud model (`gemma4:cloud`, `qwen3-vl:235b-cloud`): the server
+    on this computer passes its requests on to Ollama's servers. Ollama also
+    answers as `openai-compatible`, so the tag counts for every vendor."""
+    return spec.strip().lower().endswith((":cloud", "-cloud"))
+
+
+def screen_stays_local(cfg: Config) -> bool:
+    """True when, outside Live, no frame or app text leaves this computer
+    (public #2045): every planner and decider in use or open to an MCP caller
+    is local, and so is the pointer. Only the brain can say this: a server's
+    address may come from the shell it was started in. Unsure means False.
+    It only reports: it changes nothing in `cfg` and no gate reads it."""
+    try:
+        planners = [s for s in configured("provider", cfg) if isinstance(s, str) and s.strip()]
+        deciders = [s for s in configured("decider", cfg) if isinstance(s, str) and s.strip()]
+        return (
+            bool(planners)
+            and not any(_ollama_cloud(s) for s in (*planners, *deciders))
+            and all(is_local("provider", s, cfg) for s in planners)
+            and all(is_local("decider", s, cfg) for s in deciders)
+            and _pointer_is_local(cfg)
+        )
+    except Exception:  # unsure: say the screen may leave
+        return False
+
+
 def keep_local(cfg: Config) -> list[str]:
     """A planner on this computer keeps every job on it (public #1220).
 
@@ -90,17 +134,30 @@ def keep_local(cfg: Config) -> list[str]:
     """
     if not is_local("provider", cfg.provider, cfg):
         return []
+    return keep_unnamed_local(
+        cfg, f"your model {cfg.provider} runs on this computer", "Settings > Voice, or --stt parakeet:v3"
+    )
+
+
+def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:v3") -> list[str]:
+    """The safety check and speech-to-text the user did not name stay on this
+    computer: the offline 'local' checker, and push to talk off. Used by
+    keep_local, and by `serve --only-named-hosted` (the Windows client's
+    bundled brain, which inherits the shell's keys: a key in the environment
+    alone never sends anything to that company). `why` starts each note.
+    Changes `cfg`; returns what it changed, in plain words.
+    """
     notes = []
     if "decider" not in cfg.named and not is_local("decider", cfg.decider, cfg):
         notes.append(
-            f"your model {cfg.provider} runs on this computer, so the safety check uses the offline 'local' "
+            f"{why}, so the safety check uses the offline 'local' "
             f"checker instead of {cfg.decider} (set decider to choose a hosted one)"
         )
         cfg.decider = "local"
     if "stt" not in cfg.named and not stt_is_local(cfg.stt, cfg):
         notes.append(
-            f"your model {cfg.provider} runs on this computer, so push to talk does not send your voice to "
-            f"{cfg.stt}: pick a speech model on this computer (Settings > Voice, or --stt parakeet:v3), "
+            f"{why}, so push to talk does not send your voice to "
+            f"{cfg.stt}: pick a speech model on this computer ({voice_hint}), "
             "or set stt to choose a hosted one"
         )
         cfg.stt = "off"
@@ -110,6 +167,11 @@ def keep_local(cfg: Config) -> list[str]:
 def _same(spec: str, allowed: str) -> bool:
     if allowed.strip() == "*":
         return True
+    if _ollama_cloud(spec):
+        # A bare vendor entry (`ollama`) is about a server the user runs: it
+        # never lets a caller pick a model that server sends off this computer.
+        # A cloud tag passes only on the user's exact entry.
+        return spec == allowed.strip()
     vendor, rest = split_spec(spec)
     a_vendor, a_rest = split_spec(allowed)
     if not a_vendor or vendor != a_vendor:

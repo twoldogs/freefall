@@ -10,7 +10,7 @@ pub mod probe;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
@@ -26,14 +26,28 @@ pub fn init() -> Result<(), String> {
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
+        // The apartment must outlive this thread. windows-rs keeps the WinRT
+        // factories it has used for the whole process, and the apartment
+        // ends with the last thread that initialized it: the next thread to
+        // call through one of them then crashes (an access violation in the
+        // second end-to-end test, each on a thread of its own). A usage count
+        // that is never given back keeps the apartment for the process.
+        let _ = CoIncrementMTAUsage();
     }
     Ok(())
 }
 
 /// The app instance for `--private NAME`: the process of the topmost visible
-/// window whose executable is NAME.exe.
+/// window whose executable is NAME.exe (a Store app's through its frame).
+/// When none matches, the error lists the windows that were considered.
 pub fn find_target(name: &str) -> Result<TargetBinding, String> {
-    winlist::find_target(&probe::windows(), name, &probe::image_path)
+    winlist::find_target_in(
+        &probe::raw_windows(),
+        name,
+        &probe::memo_start_time(),
+        &probe::image_path,
+        &probe::title,
+    )
 }
 
 /// Capture, UI Automation, input and the process probe. `target` is the

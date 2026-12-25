@@ -16,7 +16,8 @@ public struct SessionConfig {
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
-    /// Ask before sending, deleting, paying or entering credentials. Off: never ask.
+    /// Ask before sending, deleting, paying or entering credentials. Off: ask
+    /// only before quitting an app or closing a window or tab.
     public var confirmations = true
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
@@ -55,6 +56,11 @@ public struct SessionConfig {
     public var speech: SpeechSettings?
     /// The OpenAI key for the optional cloud voice, read only when it is picked.
     public var speechKey: () -> String? = { nil }
+    /// Push to talk's last speech path (OnDeviceSpeech.swift): nil = none
+    /// (freefall-client). The app passes Apple's on-device recognizer.
+    public var onDeviceSpeech: OnDeviceRecognizer?
+    /// The language Apple's on-device speech listens for.
+    public var speechLocale: Locale = .current
     /// Install the listen-only takeover tap. Drive always installs it; only
     /// the app's `--self-test` (a dry run) turns it off, so the test never
     /// asks for Input Monitoring.
@@ -125,6 +131,9 @@ public final class ClientSession {
     public private(set) var sessionID: String?
     public private(set) var busy = false
     public private(set) var stopped = false
+    /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
+    /// too, it never clears.
+    private(set) var closed = false
     private var planning = false
     private var takeoverPending = false
     var acceptsTakeover: Bool {
@@ -133,6 +142,8 @@ public final class ClientSession {
     }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
+    /// Replaced in tests, so no real input tap is needed.
+    var makeTap: (SessionClock) -> UserInputTap = { UserInputTap(clock: $0) }
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
@@ -257,6 +268,7 @@ public final class ClientSession {
     var capabilities: [String] {
         var c = Freefall.capabilities
         if overlay != nil {
+            c.append("say.stream")  // the bubble shows a say line's words as they stream
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
@@ -279,7 +291,7 @@ public final class ClientSession {
         }
         // Connect only after the takeover tap is installed in drive mode.
         if config.inputTap || config.mode == .drive {
-            let t = UserInputTap(clock: clock)
+            let t = makeTap(clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, _ in
@@ -314,13 +326,18 @@ public final class ClientSession {
 
     public func close() {
         stopped = true
+        closed = true
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
-        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        screenObservers.removeAll()
+        lockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        lockObservers.removeAll()
         capturing = true  // no more retries
+        cancelCaptureRestart()
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
@@ -393,13 +410,17 @@ public final class ClientSession {
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+            DispatchQueue.main.async {
+                self?.noteScreenFrame()
+                self?.sendFrame(f)
+            }
         }
         c.seq = max(c.seq, lastFrameSeq)
         return c
     }
 
     func startCapture() {
+        guard !sharingStoppedByUser else { return }  // the user stopped sharing: only a new session shares again
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
@@ -415,6 +436,13 @@ public final class ClientSession {
                 }
             }
         }
+        c.onStop = { [weak self, weak c] error in
+            DispatchQueue.main.async {
+                guard let self, let c else { return }
+                self.captureStopped(c, error: error)
+            }
+        }
+        cancelCaptureRestart()  // this start replaces it (Private mode's own retry)
         capturer = c
         capturing = true
         Task {
@@ -425,6 +453,139 @@ public final class ClientSession {
             }
         }
         watchTargetApp()
+        watchScreens()
+    }
+
+    /// Restarts since the system stopped capture, until a frame gets through;
+    /// sets the next one's delay.
+    var captureRestarts = 0
+    var captureRestart: DispatchWorkItem?
+    /// The displays sleep: a capture cannot start until they wake.
+    var screensAsleep = false
+    var screenObservers: [NSObjectProtocol] = []
+    var lockObservers: [NSObjectProtocol] = []
+
+    /// One second after the first stop in a row, doubling up to 30 seconds.
+    static func captureRestartDelay(after restarts: Int) -> TimeInterval {
+        min(30, pow(2, Double(min(restarts, 5))))
+    }
+
+    /// The system stopped a running capture: its display went to sleep, was
+    /// unplugged, or was replaced (a closed MacBook puts a stand-in display in
+    /// place of a sleeping monitor). Without a restart the brain keeps the
+    /// last frame for good and the model acts on a picture of the lock
+    /// screen.
+    ///
+    /// The user stopping the share (the menu bar's screen sharing menu) is not
+    /// a system stop: sharing ends for this session, with no restart, and
+    /// sleep, lock or unlock do not start it again. Sharing again takes a
+    /// reconnect.
+    func captureStopped(_ source: ScreenCapturer, error: Error? = nil) {
+        if let error, ScreenCapturer.stoppedByUser(error) {
+            userStoppedSharing(source)
+            return
+        }
+        guard restartsCapture(source), captureRestart == nil else { return }
+        scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
+    }
+
+    /// The user stopped this session's sharing. Never cleared: a new session
+    /// shares again.
+    private(set) var sharingStoppedByUser = false
+
+    func userStoppedSharing(_ source: ScreenCapturer) {
+        guard capturer === source, !closed, !sharingStoppedByUser else { return }
+        sharingStoppedByUser = true
+        cancelCaptureRestart()
+        source.stop()
+        events.log("capture: stopped by the user; not restarting")
+        userStop()  // nothing runs on the last picture
+        let message = "Screen capture stopped. Reconnect to share again."
+        overlay?.model.showError(message)
+        events.error(ErrorEvent(code: "capture_stopped", message: message))
+    }
+
+    /// A restart runs while the session is open and `source` is still its
+    /// capture. The user's Stop pauses input, not capture: a restart goes
+    /// ahead during it, so the user resumes onto the current screen. A
+    /// capture that stopped itself (Private mode's shared app exited) stays
+    /// stopped, even when a restart was already waiting.
+    func restartsCapture(_ source: ScreenCapturer) -> Bool {
+        !closed && !sharingStoppedByUser && capturer === source && !source.stopped
+    }
+
+    func cancelCaptureRestart() {
+        captureRestart?.cancel()
+        captureRestart = nil
+    }
+
+    /// A frame got through: the last interruption is over, and the next one
+    /// starts from the shortest wait and may report its failure again. Not
+    /// while a restart waits: that frame is the stopped stream's last one,
+    /// and forgetting the stop would make a failed restart give up.
+    func captureRecovered() {
+        guard captureRestart == nil else { return }
+        captureRestarts = 0
+        lastCaptureFailure = nil
+    }
+
+    /// Start capture again once the display system has settled, on the display
+    /// the user is on then. Each try in a row waits longer, unless `delay`
+    /// says otherwise; a newer schedule replaces a waiting one.
+    func scheduleCaptureRestart(of source: ScreenCapturer, after delay: TimeInterval? = nil, why: String) {
+        guard !closed, !sharingStoppedByUser else { return }
+        cancelCaptureRestart()
+        let wait = delay ?? Self.captureRestartDelay(after: captureRestarts)
+        captureRestarts += 1
+        events.log("\(why); restarting in \(Int(wait)) s")
+        let work = DispatchWorkItem { [weak self, weak source] in
+            guard let self else { return }
+            self.captureRestart = nil
+            guard let source, self.connection.isOpen, self.restartsCapture(source) else { return }
+            source.stop()
+            self.startCapture()
+        }
+        captureRestart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+    }
+
+    /// A restart while the displays sleep fails (there is nothing to capture),
+    /// and the system stops no stream when they wake. So: know when they
+    /// sleep, and restart as soon as they wake.
+    func watchScreens() {
+        guard screenObservers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        screenObservers = [
+            ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensAsleep = true }
+            },
+            ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensWoke() }
+            },
+        ]
+        // Locking the Mac can stop capture without the displays sleeping
+        // (#2351). Unlocking counts as a wake, so the picture is fresh within
+        // a second instead of after the next wait (up to 30 s).
+        let dc = DistributedNotificationCenter.default()
+        lockObservers = [
+            dc.addObserver(forName: Self.screenLocked, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensAsleep = true }
+            },
+            dc.addObserver(forName: Self.screenUnlocked, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.screensWoke(why: "capture: the screen was unlocked") }
+            },
+        ]
+    }
+
+    static let screenLocked = Notification.Name("com.apple.screenIsLocked")
+    static let screenUnlocked = Notification.Name("com.apple.screenIsUnlocked")
+
+    /// The displays woke: a capture the system stopped, waiting or failed,
+    /// starts again after a second, not after its next wait.
+    func screensWoke(why: String = "capture: the displays woke") {
+        screensAsleep = false
+        guard !sharingStoppedByUser, captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
+        scheduleCaptureRestart(of: c, after: 1, why: why)
     }
 
     private var lastCaptureFailure: String?
@@ -444,6 +605,17 @@ public final class ClientSession {
             message = "Screen capture failed. Try reconnecting."
         }
         events.log("capture failed: \(cause.domain) (\(cause.code))")
+        if captureRestarts > 0, permitted, !closed, !sharingStoppedByUser {
+            // Restarting after a system stop: the display may sleep or not be
+            // back yet. Try again instead of reporting what the user cannot
+            // fix, and report only after about a minute of tries.
+            if screensAsleep {
+                events.log("capture: waiting for the displays to wake")
+                return
+            }
+            scheduleCaptureRestart(of: source, why: "capture: restart failed")
+            guard captureRestarts > 6 else { return }
+        }
         // Launching any app can trigger a retry in Private mode.
         guard lastCaptureFailure != message else { return }
         lastCaptureFailure = message
@@ -464,7 +636,7 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing else { return }
+                guard let self, self.connection.isOpen, !self.capturing, !self.sharingStoppedByUser else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()
@@ -506,13 +678,79 @@ public final class ClientSession {
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         guard mayTalk else { return }
+        talk.keep(chunk)
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+    }
+
+    /// This push to talk's audio, kept on this Mac only for the on-device
+    /// fallback; replaced by the next push to talk. The microphone's thread
+    /// appends while the main thread starts, ends and takes it: one lock.
+    final class TalkAudio: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pcm = Data()
+        private var keeping = false
+
+        func begin(keeping on: Bool) { lock.withLock { pcm = Data(); keeping = on } }
+        func end() { lock.withLock { keeping = false } }
+        func keep(_ chunk: Data) {
+            lock.withLock {
+                if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
+            }
+        }
+        /// The recording, emptied: used once.
+        func take() -> Data { lock.withLock { defer { pcm = Data() }; return pcm } }
+        var copy: Data { lock.withLock { pcm } }
+    }
+
+    let talk = TalkAudio()
+    /// The kept recording (tests).
+    var talkPCM: Data { talk.copy }
+    var saidOnDeviceNotice = false
+
+    /// The brain could not transcribe this recording (`speech_fallback`):
+    /// Apple's on-device speech tries the copy kept on this Mac. The text goes
+    /// to the brain like a typed request; when nothing on this Mac can
+    /// transcribe it, the brain's message (which says what to set up) shows.
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+        let recognizer = config.onDeviceSpeech
+        let locale = config.speechLocale
+        let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
+                                                 locale: locale, hasAudio: !pcm.isEmpty)
+        var text: String?
+        if choice == .appleOnDevice, let recognizer {
+            text = try? await recognizer.transcribe(pcm, locale: locale)
+        }
+        let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        await MainActor.run { self.finishOnDevice(heard, after: e) }
+    }
+
+    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+        guard !text.isEmpty else {
+            overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+            events.error(e)
+            return
+        }
+        events.log("push to talk: transcribed with Apple's on-device speech (\(e.message))")
+        if saidOnDeviceNotice {
+            overlay?.model.transcript(text)
+        } else {
+            saidOnDeviceNotice = true
+            overlay?.model.say(SpeechFallback.notice)
+        }
+        resumeInput()
+        send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
+    }
+
+    /// Push to talk pressed (not Live, which streams continuously).
+    public func beginTalk() {
+        talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
@@ -625,7 +863,7 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
-        lastCaptureFailure = nil
+        captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
         // A frame goes out: whatever held frames before (even a capture that
         // was restarted while holding) is over.
@@ -735,6 +973,16 @@ public final class ClientSession {
     var framesHeld: (why: SecureFieldMask.Hold, since: Double)?
     /// The last frame seq sent this session, across capture restarts.
     var lastFrameSeq: UInt32 = 0
+
+    /// When ScreenCaptureKit last delivered a real frame (never the gray
+    /// self-test frames). Proof that Screen Recording works even when
+    /// `CGPreflightScreenCaptureAccess()` says it does not.
+    public private(set) var lastScreenFrameAt: Date?
+
+    /// Called on the main queue for every captured screen frame.
+    public func noteScreenFrame(at date: Date = Date()) {
+        lastScreenFrameAt = date
+    }
 
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
         framesHeld = why.map { ($0, since) }
@@ -857,6 +1105,12 @@ public final class ClientSession {
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
+        case EventType.sayPartial:
+            // Words of a say line still streaming: shown only, never spoken
+            // or logged; the complete `say` does both, as before.
+            if let p = try? env.payload(SayPartial.self) {
+                if p.withdrawn == true { overlay?.model.withdrawPartialSay() } else { overlay?.model.sayPartial(p.text) }
+            }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
@@ -887,6 +1141,13 @@ public final class ClientSession {
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
+                if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
+                    let pcm = talk.take()
+                    if !pcm.isEmpty {
+                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        return
+                    }
+                }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
@@ -1184,7 +1445,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping)
+            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1210,7 +1471,7 @@ public final class ClientSession {
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
             let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true)
+                                             axOnly: cmd.ax_only == true, confirmed: cmd.confirmed == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {

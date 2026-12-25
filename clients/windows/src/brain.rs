@@ -18,11 +18,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use freefall_client_core::owner::{self, Place};
+
 /// How long a brain may take to listen. Its first start can be slow while
 /// Windows scans the files; the Start menu entry waits as long.
 pub const START_WAIT: Duration = Duration::from_secs(60);
 /// The most brain output lines kept for an error (the last ones).
 const KEEP_LINES: usize = 200;
+/// How long stopping the brain may take: the kill, the wait for it to exit,
+/// and the readers that collect what it printed.
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The bundled brain's Python for the client at `exe`:
 /// `<install>\bin\freefall-windows.exe` -> `<install>\brain\python\python.exe`.
@@ -33,7 +38,8 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
 }
 
 /// The brain command `freefall-brain.cmd` runs, on `addr`.
-pub fn command(python: &Path, addr: SocketAddr) -> Command {
+/// `token`: the owner token the brain proves to this client.
+pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
@@ -41,11 +47,17 @@ pub fn command(python: &Path, addr: SocketAddr) -> Command {
         .arg(addr.ip().to_string())
         .arg("--port")
         .arg(addr.port().to_string())
+        // The brain keeps the shell's keys (the planner's key lives there),
+        // but uses a hosted safety checker or speech-to-text only when the
+        // user named one (config file, FREEFALL_DECIDER / _STT): a key
+        // in the environment alone never sends anything to its company.
+        .arg("--only-named-hosted")
         // The brain exits when its stdin closes: when this client exits,
         // even if it crashes, so no brain outlives the run.
         .env("FREEFALL_EXIT_WITH_APP", "1")
         // A brain given an owner token serves only the app holding it.
-        .env_remove("FREEFALL_OWNER_TOKEN");
+        // The brain reads it once and removes it from its environment.
+        .env(owner::TOKEN_ENV, token);
     cmd
 }
 
@@ -129,11 +141,57 @@ impl StartedBrain {
 
     /// Stop the brain and collect the rest of its output. Safe to repeat.
     fn stop(&mut self) {
+        if let Some(why) = self.stop_within(STOP_WAIT) {
+            eprintln!("freefall: {why}");
+        }
+    }
+
+    /// Stop the brain, waiting at most `wait` in all for it to exit and for
+    /// its output to close. `Some(why)` when something did not stop in time:
+    /// a kill that did not land, or a process the brain started that still
+    /// holds its output open after the brain is gone.
+    ///
+    /// Both waits are real: a brain wedged in the kernel, and a checker the
+    /// brain started that inherited its pipes, outlive the brain itself.
+    /// Waiting for either forever hangs the client on quit, with nothing on
+    /// screen and no way out but closing the terminal.
+    fn stop_within(&mut self, wait: Duration) -> Option<String> {
+        let pid = self.child.id();
         drop(self.child.stdin.take());
         let _ = self.child.kill();
-        let _ = self.child.wait();
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    return Some(format!(
+                        "the brain (pid {pid}) did not stop within {} s; it may still be running",
+                        wait.as_secs()
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        // A reader ends when its pipe closes. A process the brain started
+        // can keep that pipe open after the brain is gone, so the join gets
+        // the rest of the deadline: the client stops waiting and says so.
+        let readers = std::mem::take(&mut self.readers);
+        if readers.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for reader in readers {
+                let _ = reader.join();
+            }
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => None,
+            Err(_) => Some(format!(
+                "the brain's output was still open {} s after it stopped: a process it started is holding it",
+                wait.as_secs()
+            )),
         }
     }
 
@@ -181,20 +239,69 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
-/// Before a run: if nothing listens at `url` and this client is the one in
-/// an install, start the bundled brain. `Ok(None)` when a brain (or anything
-/// else) already listens, or there is no bundled brain: the run then
-/// connects, or says it cannot reach the brain, as before.
-pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Option<StartedBrain>, String> {
+/// The brain a real run talks to.
+pub struct Ensured {
+    /// The brain this run started; dropping it stops the brain.
+    pub started: Option<StartedBrain>,
+    /// Where to connect: the asked URL, or the next free port when another
+    /// program holds the asked one.
+    pub url: String,
+    /// The token the brain must prove (None: a brain this run did not start).
+    pub owner_token: Option<String>,
+}
+
+/// How long one probe of the brain port may take.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
+
+/// Before a run. A launcher (the Start menu entry) that started a brain for
+/// `url` gave its token in the environment: while something listens there,
+/// that brain must prove it. Otherwise,
+/// in an install, start the bundled brain with a fresh owner token when
+/// nothing listens at `url`, or on the next free port when another program
+/// (not a Freefall brain) holds it. A Freefall brain someone else runs is
+/// used as it is, unverified. Outside an install nothing is started.
+pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> {
+    ensure_with(url, exe, wait, owner::from_env(url))
+}
+
+/// [`ensure`] with the launcher's token for `url` (None: no launcher).
+pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
+    let unverified = || Ensured {
+        started: None,
+        url: url.to_string(),
+        owner_token: None,
+    };
     let addr = freefall_client_core::transport::loopback_addr(url)?;
-    if listening(addr) {
-        return Ok(None);
+    // The launcher's brain, while it still listens. If it has gone (its
+    // window was closed), start our own below with a fresh token, as when no
+    // launcher was involved.
+    if let Some(token) = launcher
+        && listening(addr)
+    {
+        return Ok(Ensured {
+            owner_token: Some(token),
+            ..unverified()
+        });
     }
     let Some(python) = bundled_python(exe) else {
-        return Ok(None);
+        return Ok(unverified());
     };
-    eprintln!("No brain is running at {addr}: starting the bundled brain. It stops when this run ends.");
-    StartedBrain::start(command(&python, addr), addr, wait).map(Some)
+    match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
+        Place::Use(_) => Ok(unverified()),
+        Place::Start { addr, moved } => {
+            if let Some(note) = moved {
+                eprintln!("{note}");
+            }
+            eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
+            let token = owner::random_hex()?;
+            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            Ok(Ensured {
+                started: Some(started),
+                url: owner::url(addr),
+                owner_token: Some(token),
+            })
+        }
+    }
 }
 
 /// The hint added to "cannot reach the brain" when this client did not
@@ -229,7 +336,7 @@ mod tests {
     #[test]
     fn the_command_is_freefall_brain_cmd_on_the_clients_port() {
         let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
-        let cmd = command(Path::new("python.exe"), addr);
+        let cmd = command(Path::new("python.exe"), addr, &"a".repeat(64));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(
             args,
@@ -242,12 +349,14 @@ mod tests {
                 "--host",
                 "127.0.0.1",
                 "--port",
-                "8799"
+                "8799",
+                "--only-named-hosted"
             ]
         );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
-        assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)));
+        let token = "a".repeat(64);
+        assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
     }
 
     #[test]
@@ -257,12 +366,32 @@ mod tests {
         assert!(
             ensure(&format!("ws://{addr}/v1/session"), exe, START_WAIT)
                 .unwrap()
+                .started
                 .is_none()
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
-        assert!(ensure(&url, exe, START_WAIT).unwrap().is_none());
+        let ensured = ensure(&url, exe, START_WAIT).unwrap();
+        assert!(ensured.started.is_none() && ensured.owner_token.is_none());
+        assert_eq!(ensured.url, url);
         assert!(ensure("ws://example.com:8765/v1/session", exe, START_WAIT).is_err());
+    }
+
+    #[test]
+    fn a_launcher_token_is_used_only_while_its_brain_listens() {
+        let exe = Path::new("freefall-windows.exe");
+        let token = Some("a".repeat(64));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let ensured = ensure_with(&url, exe, START_WAIT, token.clone()).unwrap();
+        assert_eq!(ensured.owner_token, token, "the launcher's brain proves its token");
+        // The launcher's brain has gone: the token is not offered to whatever
+        // comes next; the run goes on as if no launcher were involved (here
+        // outside an install, so nothing starts and nothing is verified).
+        // (Port 1: nothing listens there, and no other test can take it.)
+        let gone = "ws://127.0.0.1:1/v1/session";
+        let ensured = ensure_with(gone, exe, START_WAIT, token).unwrap();
+        assert!(ensured.started.is_none() && ensured.owner_token.is_none());
     }
 
     #[test]
@@ -328,6 +457,66 @@ mod tests {
         assert!(brain.exited().is_none(), "still running");
         drop(brain);
         assert!(!listening(addr), "the brain stopped with the run");
+    }
+
+    /// A stand-in brain that listens and leaves a child holding its output
+    /// open, the way a checker subprocess it started does.
+    #[cfg(unix)]
+    fn with_a_leftover_child(addr: SocketAddr) -> (Command, PathBuf) {
+        let pidfile = std::env::temp_dir().join(format!("freefall-leftover-{}-{}", std::process::id(), addr.port()));
+        let script = format!(
+            "sleep 60 & echo $! > {}; exec python3 -c 'import socket, time; s = socket.socket(); \
+             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {})); \
+             s.listen(); time.sleep(60)'",
+            pidfile.display(),
+            addr.port()
+        );
+        (sh(&script), pidfile)
+    }
+
+    #[cfg(unix)]
+    fn kill_leftover(pidfile: &Path) {
+        let pid = std::fs::read_to_string(pidfile).unwrap_or_default().trim().to_string();
+        if !pid.is_empty() {
+            let _ = std::process::Command::new("kill").args(["-9", &pid]).status();
+        }
+        let _ = std::fs::remove_file(pidfile);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_brain_does_not_wait_for_a_process_it_left_behind() {
+        // The brain's own child inherits its stdout and stderr, so those
+        // pipes stay open after the brain is killed. A client that waits for
+        // the pipes to close never finishes quitting.
+        let addr = free_addr();
+        let (cmd, pidfile) = with_a_leftover_child(addr);
+        let brain = StartedBrain::start(cmd, addr, Duration::from_secs(20)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(brain);
+            let _ = tx.send(());
+        });
+        let dropped = rx.recv_timeout(Duration::from_secs(10));
+        kill_leftover(&pidfile);
+        assert!(
+            dropped.is_ok(),
+            "dropping the brain never returned: a process it started held its output open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_says_when_a_process_the_brain_started_still_holds_its_output() {
+        let addr = free_addr();
+        let (cmd, pidfile) = with_a_leftover_child(addr);
+        let mut brain = StartedBrain::start(cmd, addr, Duration::from_secs(20)).unwrap();
+        let why = brain.stop_within(Duration::from_secs(2));
+        kill_leftover(&pidfile);
+        let why = why.expect("a process still held the brain's output open, so stopping had something to say");
+        assert!(why.contains("output was still open 2 s after it stopped"), "{why}");
+        // Safe to repeat: nothing left to wait for.
+        assert_eq!(brain.stop_within(Duration::from_secs(2)), None);
     }
 
     #[cfg(unix)]

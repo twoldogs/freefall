@@ -38,6 +38,35 @@ def make(script, decider=None, delay=0.0, **cfg):
     return brain, provider, backend, decider
 
 
+def test_lines_after_a_rejected_line_never_run():
+    # The type is over the length limit, so it is rejected; the Return after
+    # it would submit whatever the field already held (public #1503).
+    long = "x" * 2001
+    brain, provider, backend, _ = make([f'click 10 10\ntype "{long}"\npress return\n', 'done "ok"\n'])
+    result = asyncio.run(brain.run("test"))
+    assert result.status == "done"
+    assert [t.command for t in result.timings] == ["click 10 10", 'done "ok"']
+    assert [e.kind for e in backend.posted].count("mouse_down") == 1
+    assert not [e for e in backend.posted if e.kind not in ("mouse_move", "mouse_down", "mouse_up")]
+    # The next turn names the rejected line and the one skipped after it.
+    told = "\n".join(str(m.content) for m in provider.calls[1]["messages"])
+    assert "type text longer than 2000 chars" in told
+    assert "The 1 line(s) after the rejected line did not run: 'press return'" in told
+    assert "no valid command lines" not in told
+
+
+def test_a_rejected_line_stops_the_rest_of_its_reply_but_not_the_run():
+    # Off screen, then a type that would go into whichever field has focus,
+    # then a done that would end the task on a step that never ran.
+    brain, provider, backend, _ = make(['click 99999 10\ntype "hello"\ndone "ok"\n', 'done "ok"\n'])
+    result = asyncio.run(brain.run("test"))
+    assert result.status == "done" and len(provider.calls) == 2
+    assert [t.command for t in result.timings] == ['done "ok"']
+    assert not backend.posted
+    told = "\n".join(str(m.content) for m in provider.calls[1]["messages"])
+    assert "The 2 line(s) after the rejected line did not run: 'type \"hello\"'; 'done \"ok\"'" in told
+
+
 def test_target_decider_sees_the_newest_frame():
     brain, _, _, decider = make('done "ok"\n', verify_done=False)
     brain.cursor = lambda: (50, 30)
@@ -86,6 +115,43 @@ def test_same_voice_final_does_not_interrupt():
     brain.task_from_partial = True
     brain.add_utterance(" read ")
     assert not brain.interrupted.is_set()
+
+
+def test_voice_revision_during_early_check_discards_held_turn_and_updates_cli_task():
+    scripts = ["click 10 10\n", 'click 20 20\ndone "old"\n', 'done "revised"\n']
+    brain, provider, backend, _ = make(scripts, dry_run=False, app_response_timeout_s=0.01, max_turns=2)
+    brain.task_from_partial = True
+
+    def register():
+        brain.note_task_id = brain.tasks.add("open", activate=True).id
+
+    async def check_partial():
+        while len(provider.calls) < 2:
+            await asyncio.sleep(0)
+        brain.add_utterance("open and read the title")
+        return 1.0
+
+    with patch.object(brain, "_early_done", check_partial):
+        result = asyncio.run(asyncio.wait_for(brain.run("open", under_lock=register), 3))
+    assert len(clicks(backend)) == 1
+    assert result.summary == "revised"
+    assert brain.tasks.active().title == "open and read the title"
+    assert "[active] open and read the title" in provider.calls[-1]["messages"][-1].content
+
+
+def test_voice_revision_during_verification_cannot_finish_the_old_request():
+    brain, provider, _, _ = make(['done "old"\n', 'done "revised"\n'])
+    brain.task_from_partial = True
+
+    async def verify(summary, retry_until):
+        if summary == "old":
+            brain.add_utterance("read the label")
+        return 1.0
+
+    with patch.object(brain, "_verify_done", verify):
+        result = asyncio.run(brain.run("read"))
+    assert result.summary == "revised"
+    assert "Task: read the label" in provider.calls[-1]["messages"][-1].content
 
 
 def test_commands_dispatch_while_model_is_still_streaming():

@@ -6,7 +6,7 @@ working-directory file may not set keys, endpoints or safety settings
 (CWD_CONFIG_UNTRUSTED).
 
 API keys are never stored in config. Config only names the environment
-variable that holds each key, so `secret-run exec --use NAME` style injection
+variable that holds each key, so a tool that injects keys into the environment
 works without the key touching disk.
 """
 
@@ -31,6 +31,11 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    # Optional Bearer key for authenticated Ollama-compatible gateways (stock
+    # local Ollama runs without one; public #1276, #1283). Only Ollama's own
+    # variable: a key meant for another OpenAI-compatible server never goes
+    # to Ollama's address ([keys] ollama = "NAME" picks another variable).
+    "ollama": ["OLLAMA_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
@@ -61,6 +66,9 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
 }
 
+# A config file is a page of settings, not a data file: cap what is read so a
+# path that is a device or a runaway file cannot be pulled into memory.
+MAX_CONFIG_BYTES = 1024 * 1024
 CWD_CONFIG = Path("freefall.toml")
 CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
@@ -177,7 +185,7 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = "openrouter:google/gemini-3.1-flash-lite"
+    provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
 
@@ -185,7 +193,7 @@ class Config:
     max_edge: int = 1280
     fps: float = 4.0
     jpeg_quality: int = 70
-    change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
+    change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail; 4x this for one 4x4 cell
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
@@ -212,7 +220,8 @@ class Config:
     # False: every mutating command waits for the decider.
     risk_fast_path: bool = True
     # Ask before irreversible, high-risk actions (send, delete, pay,
-    # credentials). False: never ask; deny rules still apply. Only the app
+    # credentials). False: ask only before quit and close shortcuts; deny
+    # rules still apply. Only the app
     # that started this brain can turn it off per session (session.create
     # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
@@ -255,7 +264,7 @@ class Config:
     stt_early: str = "auto"
 
     # live mode (README: Live mode)
-    live_provider: str = "gemini-live:gemini-4-live"
+    live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
@@ -295,6 +304,8 @@ class Config:
     # #1220, safety/egress.keep_local); `kept_local` says what that changed.
     named: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
     kept_local: list[str] = field(default_factory=list, repr=False, compare=False)
+    # How the app's planner choice and the user's config met (`_app_provider`).
+    provider_note: str = field(default="", repr=False, compare=False)
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
@@ -371,7 +382,10 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     elif isinstance(current, float):
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError(f"config {key!r} must be a finite number") from None
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -401,7 +415,7 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
-INTERNAL_FIELDS = frozenset({"named", "kept_local"})
+INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
@@ -484,13 +498,72 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
+# Vendors that route to another company's model: the company is the model's
+# prefix ("openrouter:google/..." goes to Google, "openrouter:anthropic/..."
+# to Anthropic), so the vendor alone does not say who gets the screen.
+ROUTING_VENDORS = frozenset({"openrouter", "vercel"})
+# Specs that wrap another spec: "structured:<provider spec>", "jev:openrouter:<model>".
+WRAPPING_VENDORS = {"structured": "structured", "jev": "jev", "typesafe": "jev"}
+
+
+def _service(spec: str) -> tuple[str, ...]:
+    """Who receives the screen for `spec`: equal for two specs only when they
+    reach the same company. A self-hosted server (ollama, lmstudio, vllm,
+    openai-compatible) or a direct vendor (openai, anthropic) is its vendor."""
+    vendor, rest = split_spec(spec)
+    if vendor in WRAPPING_VENDORS:
+        inner = _service(rest) if ":" in rest else ()
+        return (WRAPPING_VENDORS[vendor], *inner)
+    if vendor in ROUTING_VENDORS:
+        company, sep, _ = rest.partition("/")
+        return (vendor, company.strip().lower() if sep else rest.strip().lower())
+    return (vendor,)
+
+
+def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
+    """The app's planner choice against the one the user wrote (public #1276).
+    The user's model wins on the service the app chose: the app's Local
+    default must not replace the model a config file names for that server.
+    On another service the app's choice stays: the app told the user which
+    company gets the screen, and that company must not change behind it.
+    Through OpenRouter or Vercel the service is the model's company."""
+    if user_named and _service(cfg.provider) == _service(app):
+        if cfg.provider != app:
+            cfg.provider_note = f"planner {cfg.provider} from your config file or environment, not the app's {app}"
+        return
+    if user_named and cfg.provider != app:
+        cfg.provider_note = (
+            f"your config file or environment names planner {cfg.provider}, but the app chose {app} on another "
+            "service, so the app's choice is used (change it in Settings > Models)"
+        )
+    cfg.provider = app
+
+
+def load_config(
+    path: str | Path | None = None,
+    overrides: dict[str, Any] | None = None,
+    app_provider: str | None = None,
+) -> Config:
+    """Built-in defaults, then the config files, the environment and
+    `overrides`. `app_provider` is the planner the app chose (`serve
+    --app-provider`): see `_app_provider`."""
     cfg = Config()
     named: set[str] = set()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
     for p in paths:
-        if path is None and not p.is_file():
-            continue
+        if not p.is_file():
+            if path is None:
+                continue
+            # An explicit --config that is a directory, a device or a FIFO is
+            # not a config file: /dev/zero never ends (MemoryError) and a FIFO
+            # blocks until a writer appears, so refuse the path instead of
+            # opening it.
+            if p.exists():
+                raise ConfigError(f"cannot read config {p}: not a regular file")
+            # A path that does not exist falls through: reading it reports
+            # "No such file or directory" like before.
+        elif p.stat().st_size > MAX_CONFIG_BYTES:
+            raise ConfigError(f"cannot read config {p}: larger than {MAX_CONFIG_BYTES} bytes")
         try:
             # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
             data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
@@ -514,7 +587,15 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             named.add(name)
     if overrides:
         named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+    if app_provider and not (overrides or {}).get("provider"):
+        _app_provider(cfg, app_provider, "provider" in named)
+        named.add("provider")
     cfg.named = frozenset(named)
+    # Check the effective value so a valid override can replace a TOML nan or inf.
+    for f in fields(cfg):
+        value = getattr(cfg, f.name)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ConfigError(f"config {f.name!r} must be a finite number")
     # Path("") is the current directory. Only store notes, tasks or logs
     # there if the user chose it explicitly (e.g. ".").
     if not cfg.data_dir.strip():
@@ -533,6 +614,59 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    # Capture settings with a range: an fps of 0 or less makes the capturer
+    # sleep for its floor period, a quality outside 1-100 is silently ignored
+    # by the encoder, a max_edge below 1 shrinks every frame to a single pixel
+    # and a negative display index names no screen. Each one degraded capture
+    # without a word, so each is refused where the other bounds are checked.
+    if not (math.isfinite(cfg.fps) and cfg.fps > 0):
+        raise ConfigError(f"fps must be greater than 0, not {cfg.fps!r} (check FREEFALL_FPS or the config file)")
+    if not 1 <= cfg.jpeg_quality <= 100:
+        raise ConfigError(
+            f"jpeg_quality must be between 1 and 100, not {cfg.jpeg_quality!r} "
+            "(check FREEFALL_JPEG_QUALITY or the config file)"
+        )
+    if cfg.max_edge < 1:
+        raise ConfigError(
+            f"max_edge must be at least 1, not {cfg.max_edge!r} (check FREEFALL_MAX_EDGE or the config file)"
+        )
+    if cfg.display < 0:
+        raise ConfigError(
+            f"display must be 0 (the display under the cursor) or a display index, not {cfg.display!r} "
+            "(check FREEFALL_DISPLAY or the config file)"
+        )
+    # The change gate compares with both of these, so a negative or NaN value
+    # inverts it instead of changing a number: a NaN threshold never reports a
+    # change (a changed screen is never sent) and a NaN heartbeat never fires
+    # (the model works from a stale view). Zero is a choice: keep every frame.
+    if not (math.isfinite(cfg.change_threshold) and cfg.change_threshold >= 0):
+        raise ConfigError(
+            f"change_threshold must be 0 or more, not {cfg.change_threshold!r} "
+            "(check FREEFALL_CHANGE_THRESHOLD or the config file)"
+        )
+    if not (math.isfinite(cfg.heartbeat_s) and cfg.heartbeat_s >= 0):
+        raise ConfigError(
+            f"heartbeat_s must be 0 or more, not {cfg.heartbeat_s!r} (check FREEFALL_HEARTBEAT_S or the config file)"
+        )
+    # A timeout of zero or less does not mean "no limit", it means "expire at
+    # once": max_seconds ends every task before its first turn, and
+    # app_response_timeout_s stops waiting for the frame the app was asked to
+    # replace, so the next step acts on the old one. risk_timeout_s expiring at
+    # once sends every safety question down the timeout path.
+    if not (math.isfinite(cfg.max_seconds) and cfg.max_seconds > 0):
+        raise ConfigError(
+            f"max_seconds must be greater than 0, not {cfg.max_seconds!r} (check FREEFALL_MAX_SECONDS or the config file)"
+        )
+    if not (math.isfinite(cfg.app_response_timeout_s) and cfg.app_response_timeout_s > 0):
+        raise ConfigError(
+            f"app_response_timeout_s must be greater than 0, not {cfg.app_response_timeout_s!r} "
+            "(check FREEFALL_APP_RESPONSE_TIMEOUT_S or the config file)"
+        )
+    if not (math.isfinite(cfg.risk_timeout_s) and cfg.risk_timeout_s > 0):
+        raise ConfigError(
+            f"risk_timeout_s must be greater than 0, not {cfg.risk_timeout_s!r} "
+            "(check FREEFALL_RISK_TIMEOUT_S or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

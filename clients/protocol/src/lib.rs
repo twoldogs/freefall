@@ -48,6 +48,10 @@ pub mod ev {
     pub const CONFIRM_REQUEST: &str = "confirm.request";
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
+    /// The words so far of a say line still streaming: display only, and
+    /// sent only to clients with the `say.stream` capability, so this client
+    /// ignores it (the `say` that follows carries the whole line).
+    pub const SAY_PARTIAL: &str = "say.partial";
     pub const TASK_UPDATED: &str = "task.updated";
     pub const CLOCK_REPORT: &str = "clock.report";
     pub const ERROR: &str = "error";
@@ -78,7 +82,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -87,6 +91,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::CONFIRM_REQUEST,
     ev::INK_DRAW,
     ev::SAY,
+    ev::SAY_PARTIAL,
     ev::TASK_UPDATED,
     ev::CLOCK_REPORT,
     ev::ERROR,
@@ -193,6 +198,12 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The owner proof of a client whose launcher started the brain: a
+    /// fresh nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -286,6 +297,11 @@ pub struct AxElement {
     /// `Some(false)` for a disabled element; omitted when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Title and text of the dialog, sheet or alert the element sits in
+    /// (`Delete "Report 12"? This cannot be undone.`), for the brain's
+    /// safety gate; omitted outside a dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -320,10 +336,23 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_key_env: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    /// The brain's speech-to-text spec. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt: Option<String>,
+    /// Speech-to-text runs on this computer. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_local: Option<bool>,
+    /// The brain's answer to the owner proof: HMAC-SHA256(token,
+    /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
+    /// the brain holds no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -361,6 +390,10 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    /// The user said yes to this line (the brain asked first). The client
+    /// types into a password field only with it (`secure_field` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -388,6 +421,10 @@ pub struct Say {
 pub struct ErrorEvent {
     pub code: String,
     pub message: String,
+    /// Push to talk only: the brain could not transcribe the recording, so a
+    /// client may transcribe its own copy on device (the Mac app does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_fallback: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

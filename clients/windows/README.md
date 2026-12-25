@@ -19,6 +19,12 @@ frame, and Windows draws its yellow capture border around it while the run
 lasts. `--private WindowsTerminal` is refused: its tabs can hold other
 programs, so the agent could see or type into the wrong one. Start a shell in
 a console window of its own (`conhost.exe powershell`) and name the shell.
+A Store app is found by its own executable (`Notepad`, `CalculatorApp`), not by
+ApplicationFrameHost, which draws every Store app's frame:
+`--private ApplicationFrameHost` is refused for that reason. When no window
+matches, the error lists the visible windows it considered (title, executable
+file name, and why each did not count); titles can name your files, so edit
+them before sharing that list.
 Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
@@ -42,11 +48,12 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Part | Windows API | Decisions (tested on any OS) |
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
+| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, fit the longer edge to 1920) |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
+| Password manager windows (desktop apps) | The visible part blacked out of every frame before JPEG, full screen and Private mode: windows whose app image (QueryFullProcessImageNameW) is 1Password, Bitwarden, KeePassXC, KeePass, Dashlane, LastPass, Proton Pass or CredentialUIBroker, and Explorer's window titled exactly "Credential Manager"; a window above covers it unless it is layered, click-through (WS_EX_LAYERED, WS_EX_TRANSPARENT) or left out of capture (GetWindowDisplayAffinity); the list is read before and after each grab; `--show-password-managers` turns it off | `winlist.rs` (`password_manager_rects`), `win/capture.rs` |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
+| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus or caret window, and a focus, caret or active window of another process (a WebView2 or browser embed) refuses the line with `off_target_window`; with neither, the window of the last `click` or `double` line (a drag, hold or scroll never sets it) or a unique visible writable `Edit`/`RichEdit*` child such as Windows 11 Notepad's `RichEditD2DPT`, never guessing across multiple fields; a window beyond focus and caret that is, holds or may be a password field (`ES_PASSWORD` on any edit by its real class, so WinForms and VCL too, or UIA `IsPassword` on it or inside it; unreadable counts as one) refuses the line rather than sending it to another field, and a click on the top window itself or on a window that is gone falls back to the active window (UIA calls time out after 2 s, and a hung app counts as unreadable); plain text typing is read back through UIA `TextPattern`/`ValuePattern` afterwards, never from a password field or one under it: text that changed in any way counts as delivered (autocomplete, autocorrect, a length limit), and only a field left unchanged for 1 s, and still unchanged 300 ms after its UI thread answers a message, fails with `type_not_delivered` (a thread that does not answer within 2 s is not checked)). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs` (`verify_typed`), `winlist.rs` (`background_key_target`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
@@ -127,9 +134,49 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   stops it when the run ends; the brain also exits when the client's pipe to
   it closes. If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
-  line each. A brain that already listens is used as is. `--fake` never
-  starts one (it is the Start menu entry's check), and a client outside an
-  install adds how to start a brain to "cannot reach the brain".
+  line each. `--fake` never starts one (it is the Start menu entry's check),
+  and a client outside an install adds how to start a brain to "cannot reach
+  the brain".
+
+- **The brain proves it is ours.** A brain the client or the Start menu entry
+  starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
+  entry makes it with the bundled Python). Every client run sends a fresh
+  nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
+  `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
+  nonce) back in `session.created`: the Mac app's handshake. Until then the
+  client acts on nothing the brain sends (no command, element table or
+  confirmation reply), and without it the run stops with "brain not
+  verified" before any frame. The token never crosses the socket. If another
+  program (not a Freefall brain) holds the asked port, the client starts its
+  brain on the next free one, up to 10 ports on. A brain started by hand
+  (`freefall-brain.cmd`, no token) is used as it is, and the run prints
+  "brain not verified: this launch did not start the brain".
+
+- **A second launch.** A brain started with a token serves only the
+  Freefall that started it. A second Start menu launch, or
+  `freefall-windows` in a terminal, while that brain runs is refused by
+  it: the client says "another Freefall is running ... Close that Freefall
+  first (on Windows, the "Freefall brain" window on the taskbar)" and exits
+  3, and the Start menu entry prints "Freefall is already running" at once
+  instead of waiting a minute for a second brain that cannot get the port.
+  If the first launch's brain window was closed, `freefall-windows` starts
+  its own brain with a fresh token.
+
+- **Keys and hosted services.** The brain the client or the Start menu entry
+  starts keeps the keys set in the shell (that is where the planner's key
+  lives on Windows), but runs with `serve --only-named-hosted`: the safety
+  check and speech-to-text use a hosted model only when you named one
+  (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
+  `FREEFALL_STT`, or `--decider` / `--stt` to `freefall-brain.cmd`).
+  Otherwise the safety check is the offline `local` checker and push to talk
+  is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
+  saying so (public #1250). Every run then prints which hosted services the
+  brain sends the screen, text or audio to, from its `session.created`, for
+  example `hosted services the brain sends screen, text or audio to:
+  Anthropic (planner)`. A self-hosted server is named when its
+  `FREEFALL_<VENDOR>_BASE_URL` in this shell is not loopback; an
+  OpenAI-compatible server without one is named as "set in the brain's
+  config". `freefall-brain.cmd` run by hand does not add the flag.
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
@@ -144,6 +191,18 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
+- **Package check.** Before installing anything, the `msi` CI job and the
+  release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
+  the MSI's own database and fails unless it ships `freefall.cmd`, both
+  `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
+  `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
+  the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
+  Start menu entry and no setup pages (public #1440, #1462). The same script
+  runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.
+- **No Visual C++ runtime needed.** The client links the C runtime in
+  (`+crt-static`): a clean Windows has no Visual C++ runtime, and the
+  v0.2.0 client needed `VCRUNTIME140.dll`. The CI runners have that runtime,
+  so the build checks the client's imports (`check_msi.py imports`) instead.
 - **Install check.** The `msi` CI job and the release job run
   `packaging/check-msi.ps1` on the runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,

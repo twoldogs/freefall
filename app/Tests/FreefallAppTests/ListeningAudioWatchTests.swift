@@ -41,6 +41,8 @@ private func watchState(_ mic: FakeMic) -> AppState {
     s.voiceOn = true
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
     s.startAudioWatch = { _ in { } }  // no timer in tests: tests call the check directly
+    s.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+    s.recordReadiness = { _ in }
     s.session = ClientSession(config: SessionConfig())
     s.status = .connected
     return s
@@ -218,7 +220,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     #expect(state.overlay.model.labelText != AppState.noAudioWarning)
 }
 
-// MARK: - A stall that goes on (review round 2)
+// MARK: - A stall that goes on
 
 /// The overlay's own 4 s error reset, run through its real code path.
 @MainActor

@@ -53,6 +53,9 @@ class Decision(BaseModel):
     levels: int | None = Field(None, ge=2, le=10)
 
 
+QUERY_TIMEOUT = 10.0
+
+
 class Bridge:
     def __init__(self):
         self.local = None
@@ -93,10 +96,17 @@ class Bridge:
             request = dict(op=op, **args)
             if token is not None:
                 request["token"] = token
+            # A mutating request may wait for the user. Bound only read-only queries.
+            deadline = asyncio.timeout(QUERY_TIMEOUT if op in {"observe", "tasks", "task_status"} else None)
             try:
-                writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-                response = json.loads(await reader.readline())
+                async with deadline:
+                    writer.write(json.dumps(request).encode() + b"\n")
+                    await writer.drain()
+                    response = json.loads(await reader.readline())
+            except TimeoutError as exc:
+                if deadline.expired():
+                    raise TimeoutError("Brain control query timed out") from exc
+                raise
             finally:
                 writer.close()
             if token is not None and response.get("error") == "unauthorized":
@@ -150,23 +160,35 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent.
+        A task list: `text` with one numbered or bulleted line per task (two or more) runs them
+        one after another, each checked and confirmed on its own; `list` holds every task_id.
+        A failed task stops the list unless a line says "keep going if one fails"; the tasks
+        that did not start end "stopped" with a note. While a task runs this refuses as busy."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
     async def freefall_task_status(id: int) -> dict:
-        """Look up one task by numeric ID, including notes and completion state. An ID from
-        before the app reconnected is an unknown task, never another one."""
+        """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
+        notes and outcome ("needs_input" when it ended on a question for the user,
+        "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
+        or an upgrade an earlier id may be unknown; then its outcome is unavailable, so check
+        what actually happened before submitting the task again. An unknown id never answers
+        for another task."""
         return await bridge.call("task_status", id=id)
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
-        """List this session's active, queued, done and stopped tasks."""
+        """List this session's active, queued, done and stopped tasks. Each has `outcome`:
+        "needs_input" (done on a question for the user: bring it back to them), "completed",
+        "stopped", or null while active or queued."""
         return await bridge.call("tasks")
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        """Run validated command lines in order through safety in the current mode. Coordinates are
+        JPEG pixels. At most 12 lines per call (the shared act cap); a longer batch is refused
+        whole and no line runs."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()
@@ -174,6 +196,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
+        instruction = instruction.strip()
+        if not instruction:
+            # Otherwise the empty line reaches the command parser and comes back
+            # as "invalid command batch", which names neither the tool nor the argument.
+            raise ValueError("point needs an instruction, e.g. 'Click the \"Apply\" button'")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 

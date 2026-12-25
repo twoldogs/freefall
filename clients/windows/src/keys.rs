@@ -27,6 +27,18 @@ pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 pub const WHEEL_DELTA: i64 = 120;
 
+/// Wheel units for a count of scroll lines (positive up or left, as
+/// `PlannedEvent::Scroll`): a notch of `WHEEL_DELTA` is three lines
+/// (`LINES_PER_NOTCH`, Windows' default wheel scroll lines), so a line is 40
+/// units and the brain's 120 px notch is one Windows notch. None past the
+/// signed 16-bit range a wheel record or message carries.
+pub fn wheel_units(lines: i64) -> Option<i16> {
+    use freefall_client_core::plan::LINES_PER_NOTCH;
+    lines
+        .checked_mul(WHEEL_DELTA / LINES_PER_NOTCH)
+        .and_then(|units| i16::try_from(units).ok())
+}
+
 /// Left and right Shift, Ctrl, Alt and Windows keys: input must not start
 /// while the user holds one, or plain input would become a different
 /// shortcut. Side-specific codes, so a key the agent itself holds (left
@@ -206,10 +218,64 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     (out, gap)
 }
 
+/// The Start-key chords as virtual keys, sorted: win, win+s and ctrl+esc
+/// (the brain's `APP_SEARCH_COMBOS` for Windows).
+const START_CHORDS: [&[u16]; 3] = [&[0x5B], &[0x53, 0x5B], &[0x1B, 0xA2]];
+
+/// The batch is one Start-key line: only key downs and ups (and pauses) of
+/// one Start chord, every key let go again. Opens Start (public #3045).
+pub fn is_start_key(events: &[PlannedEvent]) -> bool {
+    let (mut down, mut up) = (Vec::new(), Vec::new());
+    for e in events {
+        let (list, key) = match e {
+            PlannedEvent::KeyDown { key } => (&mut down, key),
+            PlannedEvent::KeyUp { key } => (&mut up, key),
+            PlannedEvent::Sleep { .. } => continue,
+            _ => return false,
+        };
+        match virtual_key(key) {
+            Ok(Vk::Code(vk)) => list.push(vk),
+            _ => return false,
+        }
+    }
+    down.sort_unstable();
+    up.sort_unstable();
+    down == up && START_CHORDS.contains(&down.as_slice())
+}
+
+/// The batch only pauses (a `wait` line): it moves no key and no pointer.
+pub fn only_pauses(events: &[PlannedEvent]) -> bool {
+    events.iter().all(|e| matches!(e, PlannedEvent::Sleep { .. }))
+}
+
+/// The process image is the Start menu or its search (Windows 11
+/// StartMenuExperienceHost and SearchHost, Windows 10 SearchApp), run from
+/// its package folder under Windows\SystemApps: a program of the same name
+/// anywhere else is not Start.
+pub fn is_start_image(path: &str) -> bool {
+    let parts: Vec<String> = path.split(['\\', '/']).map(str::to_ascii_lowercase).collect();
+    let [.., windows, system_apps, _package, name] = parts.as_slice() else {
+        return false;
+    };
+    windows == "windows"
+        && system_apps == "systemapps"
+        && matches!(
+            name.as_str(),
+            "searchhost.exe" | "searchapp.exe" | "startmenuexperiencehost.exe"
+        )
+}
+
 /// What drive mode checks before each typed character after the first
 /// (#939 review): a 2,000-character line types for seconds, and Esc twice,
 /// a takeover, held modifiers and the window in front are otherwise only
 /// looked at between commands. Any change stops the line.
+///
+/// One exception, only when the line comes right after a Start-key line
+/// ([`TypingWatch::after_start_key`]): Start takes a moment to open, so the
+/// window in front at the first character may still be the old one, and
+/// Start or its search coming forward then is where the keys were meant to
+/// go (public #3045). Any other window coming forward still stops the line,
+/// and so does leaving Start for another window.
 pub struct TypingWatch<'a> {
     /// A count of user input the hooks saw (key or button down, scroll);
     /// any change since the line began stops it, and so does `u64::MAX`,
@@ -223,6 +289,8 @@ pub struct TypingWatch<'a> {
     pub on_target: &'a dyn Fn(isize) -> bool,
     input_at_start: u64,
     window: Option<isize>,
+    /// Set by [`TypingWatch::after_start_key`]: whether a window is Start's.
+    start_window: Option<&'a dyn Fn(isize) -> bool>,
 }
 
 impl<'a> TypingWatch<'a> {
@@ -240,7 +308,15 @@ impl<'a> TypingWatch<'a> {
             on_target,
             input_at_start: user_input(),
             window: None,
+            start_window: None,
         }
+    }
+
+    /// This line comes right after a Start-key line: Start or its search
+    /// (`is_start`) may come forward while it types. Only those windows.
+    pub fn after_start_key(mut self, is_start: &'a dyn Fn(isize) -> bool) -> Self {
+        self.start_window = Some(is_start);
+        self
     }
 
     /// Ok while typing may go on. The window in front is taken at the first
@@ -262,6 +338,10 @@ impl<'a> TypingWatch<'a> {
         match self.window {
             None => self.window = Some(now),
             Some(w) if w != now => {
+                if self.start_window.is_some_and(|is_start| is_start(now)) {
+                    self.window = Some(now); // Start opened (public #3045)
+                    return Ok(());
+                }
                 return Err("off_target_window: another window came to the front while typing".into());
             }
             Some(_) => {}
@@ -426,6 +506,31 @@ pub fn drive(
     Ok(())
 }
 
+/// The keyboard layout the keys still held went down with. They go up with
+/// it too: by then another window, with another layout, may be in front,
+/// where a punctuation key (`hold ;`) maps to another key or to none, so the
+/// held key would stay down. `L` is the platform's layout handle.
+#[derive(Debug, Default)]
+pub struct HeldLayout<L>(Option<L>);
+
+impl<L: Copy> HeldLayout<L> {
+    /// The layout for a batch: the held keys' while any are held, else `front`.
+    pub fn for_batch(&self, front: L) -> L {
+        self.0.unwrap_or(front)
+    }
+
+    /// After a batch sent with `used`: kept while keys stay held, forgotten
+    /// once none do.
+    pub fn after_batch(&mut self, held: &Held, used: L) {
+        self.0 = (!held.is_empty()).then_some(used);
+    }
+
+    /// The layout to let every held key go with; forgotten afterwards.
+    pub fn for_release(&mut self, front: L) -> L {
+        self.0.take().unwrap_or(front)
+    }
+}
+
 /// Records that let go of everything in `held`.
 pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
     records_each(&held.release_events(), screen, layout)
@@ -539,21 +644,21 @@ pub fn records_with(
                 flags: buttons(*button).1,
             }),
             PlannedEvent::Scroll { dx, dy } => {
-                // Positive wheel deltas scroll up or right; the value is a signed 16-bit count.
-                // Checked: a huge or i64::MIN distance must be refused, not overflow.
-                let reach = dx
-                    .checked_abs()
-                    .zip(dy.checked_abs())
-                    .and_then(|(a, b)| a.max(b).checked_mul(WHEEL_DELTA));
-                if !matches!(reach, Some(r) if r <= 32767) {
+                // Lines are positive up or left; positive wheel deltas scroll
+                // up or right, so the horizontal sign flips. Checked: a huge
+                // or i64::MIN distance is refused, never overflowed.
+                let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
                     return Err("scroll distance exceeds the Windows wheel range".into());
-                }
-                for (flags, lines) in [(MOUSEEVENTF_WHEEL, *dy), (MOUSEEVENTF_HWHEEL, -*dx)] {
-                    if lines != 0 {
+                };
+                for (flags, data) in [
+                    (MOUSEEVENTF_WHEEL, i32::from(up)),
+                    (MOUSEEVENTF_HWHEEL, -i32::from(left)),
+                ] {
+                    if data != 0 {
                         out.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
-                            data: (lines * WHEEL_DELTA) as i32,
+                            data,
                             flags,
                         });
                     }
@@ -668,25 +773,26 @@ mod tests {
         );
         let r = records(&ev(PlannedEvent::Unicode { text: "é😀".into() }), screen).unwrap();
         assert_eq!(r.len(), 6, "one BMP unit plus a surrogate pair, down and up each");
-        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -2 }), screen).unwrap();
+        // Lines, positive up and left: 2 lines down, 1 line right.
+        let r = records(&ev(PlannedEvent::Scroll { dx: -1, dy: -2 }), screen).unwrap();
         assert_eq!(
             r,
             vec![
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -240,
+                    data: -80,
                     flags: MOUSEEVENTF_WHEEL
                 },
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -120,
+                    data: 40,
                     flags: MOUSEEVENTF_HWHEEL
                 },
             ]
         );
-        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 820 }), screen).is_err());
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
@@ -694,12 +800,96 @@ mod tests {
             );
         }
         assert_eq!(
-            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 273 }), screen)
+            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 819 }), screen)
                 .unwrap()
                 .len(),
             1
         );
         assert!(records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).is_err());
+    }
+
+    #[test]
+    fn scroll_commands_scroll_the_pixels_asked_the_way_asked() {
+        // Public #1195 and #322: `scroll X Y DX DY` is in screenshot pixels,
+        // DY > 0 down and DX > 0 right. 40 px are a line and 120 px (the
+        // brain's NOTCH_PX) one notch of WHEEL_DELTA; the wheel's positive
+        // deltas scroll up and right.
+        use crate::background::{Msg, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, messages};
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 1920.0, 1080.0],
+            frame: [1920, 1080],
+        };
+        let screen = [0, 0, 1920, 1080];
+        let planned = |line: &str| plan(&parse(line).unwrap(), &map).unwrap();
+        let wheel = |line: &str| -> Vec<(u32, i32)> {
+            records(&planned(line), screen)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Record::Mouse { data, flags, .. } if flags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL) != 0 => {
+                        Some((flags, data))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // "scroll down" (360 px, three notches) scrolls down three notches.
+        assert_eq!(wheel("scroll 10 10 0 360"), [(MOUSEEVENTF_WHEEL, -360)]);
+        assert_eq!(wheel("scroll 10 10 0 -360"), [(MOUSEEVENTF_WHEEL, 360)]);
+        assert_eq!(
+            wheel("scroll 10 10 0 120"),
+            [(MOUSEEVENTF_WHEEL, -(WHEEL_DELTA as i32))]
+        );
+        // Most of a 1080-line frame is no longer out of range.
+        assert_eq!(wheel("scroll 10 10 0 918"), [(MOUSEEVENTF_WHEEL, -920)]);
+        // Small distances still move one line, the right way.
+        assert_eq!(wheel("scroll 10 10 0 3"), [(MOUSEEVENTF_WHEEL, -40)]);
+        assert_eq!(wheel("scroll 10 10 0 -59"), [(MOUSEEVENTF_WHEEL, 40)]);
+        // DX > 0 scrolls right: positive horizontal wheel data.
+        assert_eq!(wheel("scroll 10 10 120 0"), [(MOUSEEVENTF_HWHEEL, 120)]);
+        assert_eq!(wheel("scroll 10 10 -120 0"), [(MOUSEEVENTF_HWHEEL, -120)]);
+        assert_eq!(
+            wheel("scroll 10 10 80 -120"),
+            [(MOUSEEVENTF_WHEEL, 120), (MOUSEEVENTF_HWHEEL, 80)]
+        );
+        // The largest distance a 16-bit wheel delta carries (819 lines), and past it.
+        assert_eq!(wheel("scroll 10 10 0 32760"), [(MOUSEEVENTF_WHEEL, -32_760)]);
+        assert!(records(&planned("scroll 10 10 0 32800"), screen).is_err());
+        // Background mode posts the same deltas.
+        assert_eq!(
+            messages(&planned("scroll 10 10 0 360")).unwrap(),
+            [Msg::Wheel {
+                msg: WM_MOUSEWHEEL,
+                x: 10.5,
+                y: 10.5,
+                delta: -360
+            }]
+        );
+        assert_eq!(
+            messages(&planned("scroll 10 10 80 -120")).unwrap(),
+            [
+                Msg::Wheel {
+                    msg: WM_MOUSEWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: 120
+                },
+                Msg::Wheel {
+                    msg: WM_MOUSEHWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: 80
+                },
+            ]
+        );
+        assert!(
+            messages(&planned("scroll 10 10 0 32800"))
+                .unwrap_err()
+                .contains("wheel range")
+        );
     }
 
     #[test]
@@ -757,6 +947,93 @@ mod tests {
 
     fn no_layout(_: char) -> Option<i16> {
         None
+    }
+
+    #[test]
+    fn a_held_punctuation_key_goes_up_as_it_went_down_only_with_the_same_layout() {
+        // From public #1561 (fiodorov9): another window's layout maps ';'
+        // elsewhere (here 'Z', as on Dvorak) or to a shifted key, which is
+        // dropped, so the layout a key went down with must be kept.
+        let us = |c: char| (c == ';').then_some(0x00BA);
+        let other = |c: char| (c == ';').then_some(0x005A);
+        let shifted = |c: char| (c == ';').then_some(0x01BC);
+        let mut held = Held::default();
+        let mut down = Vec::new();
+        drive(
+            &[PlannedEvent::KeyDown { key: ";".into() }],
+            SCREEN,
+            &us,
+            &mut held,
+            &mut |b| {
+                down.extend_from_slice(b);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        let vk = |r: &[Record]| match r {
+            [Record::Key { vk, .. }] => Some(*vk),
+            _ => None,
+        };
+        assert_eq!(vk(&down), Some(0xBA));
+        assert_eq!(vk(&release_records(&held, SCREEN, &us)), Some(0xBA));
+        assert_eq!(
+            vk(&release_records(&held, SCREEN, &other)),
+            Some(0x5A),
+            "another key goes up"
+        );
+        assert!(release_records(&held, SCREEN, &shifted).is_empty(), "no key goes up");
+    }
+
+    /// Layout handles 1 (US: ';' is 0xBA) and 2 (';' is Z's key).
+    fn layout_of(id: u8) -> impl Fn(char) -> Option<i16> {
+        move |c| (c == ';').then_some(if id == 1 { 0x00BA } else { 0x005A })
+    }
+
+    /// One drive batch the way win/input.rs sends it, with `front` in front.
+    fn batch(events: &[PlannedEvent], front: u8, held: &mut Held, pin: &mut HeldLayout<u8>) -> Vec<Record> {
+        let layout = pin.for_batch(front);
+        let mut sent = Vec::new();
+        drive(
+            events,
+            SCREEN,
+            &layout_of(layout),
+            held,
+            &mut |b| {
+                sent.extend_from_slice(b);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        pin.after_batch(held, layout);
+        sent
+    }
+
+    #[test]
+    fn held_keys_go_up_with_the_layout_they_went_down_with() {
+        let vk = |r: &[Record]| match r {
+            [Record::Key { vk, .. }] => Some(*vk),
+            _ => None,
+        };
+        let (mut held, mut pin) = (Held::default(), HeldLayout::default());
+        let down = batch(&[PlannedEvent::KeyDown { key: ";".into() }], 1, &mut held, &mut pin);
+        assert_eq!(vk(&down), Some(0xBA));
+        // Another window, with layout 2, is now in front.
+        let up = batch(&[PlannedEvent::KeyUp { key: ";".into() }], 2, &mut held, &mut pin);
+        assert_eq!(vk(&up), Some(0xBA), "the key that went down goes up");
+        assert!(held.is_empty());
+        // Nothing held: the front window's layout again.
+        let press = batch(&[PlannedEvent::KeyDown { key: ";".into() }], 2, &mut held, &mut pin);
+        assert_eq!(vk(&press), Some(0x5A));
+
+        // release all / Esc twice / a takeover: the same rule.
+        let layout = pin.for_release(1);
+        assert_eq!(vk(&release_records(&held, SCREEN, &layout_of(layout))), Some(0x5A));
+        held.clear();
+        assert_eq!(pin.for_batch(1), 1, "forgotten after the release");
     }
 
     #[test]
@@ -992,6 +1269,223 @@ mod tests {
         assert!(w.check(&held).is_ok());
         front.set(101); // still the target app, but another of its windows
         assert!(w.check(&held).unwrap_err().contains("another window"));
+    }
+
+    fn key(down: bool, k: &str) -> PlannedEvent {
+        if down {
+            PlannedEvent::KeyDown { key: k.into() }
+        } else {
+            PlannedEvent::KeyUp { key: k.into() }
+        }
+    }
+
+    #[test]
+    fn start_key_lines_are_win_win_s_and_ctrl_esc_only() {
+        let press = |keys: &[&str]| -> Vec<PlannedEvent> {
+            let mut out: Vec<PlannedEvent> = keys.iter().map(|k| key(true, k)).collect();
+            out.push(PlannedEvent::Sleep { ms: 10 });
+            out.extend(keys.iter().rev().map(|k| key(false, k)));
+            out
+        };
+        assert!(is_start_key(&press(&["cmd"])));
+        assert!(is_start_key(&press(&["win"])));
+        assert!(is_start_key(&press(&["cmd", "s"])));
+        assert!(is_start_key(&press(&["control", "escape"])));
+        assert!(is_start_key(&press(&["ctrl", "esc"])));
+        for other in [
+            &["cmd", "r"][..],
+            &["cmd", "e"],
+            &["return"],
+            &["s"],
+            &["escape"],
+            &["control", "s"],
+        ] {
+            assert!(!is_start_key(&press(other)), "{other:?} is no Start key");
+        }
+        // Held, not let go again (`hold cmd`): another shortcut is coming.
+        assert!(!is_start_key(&[key(true, "cmd")]));
+        // Anything else in the batch: no Start-key line.
+        let mut typed = press(&["cmd"]);
+        typed.push(PlannedEvent::Unicode { text: "Notepad".into() });
+        assert!(!is_start_key(&typed));
+        let mut clicked = vec![PlannedEvent::MouseMove { x: 1.0, y: 1.0 }];
+        clicked.extend(press(&["cmd"]));
+        assert!(!is_start_key(&clicked));
+        assert!(!is_start_key(&[]));
+        assert!(!is_start_key(&[PlannedEvent::Sleep { ms: 600 }]));
+        assert!(only_pauses(&[PlannedEvent::Sleep { ms: 600 }]));
+        assert!(!only_pauses(&press(&["cmd"])));
+    }
+
+    #[test]
+    fn start_windows_are_searchhost_start_menu_and_searchapp() {
+        assert!(is_start_image(
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"
+        ));
+        assert!(is_start_image(
+            r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"
+        ));
+        assert!(is_start_image(
+            r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\searchapp.exe"
+        ));
+        for other in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\explorer.exe",
+            "SearchHost.exe.lnk",
+            r"C:\Tools\MySearchHost.exe",
+            r"C:\Tools\SearchHost.exe",
+            r"C:\Tools\SystemApps\Search\SearchHost.exe",
+            r"C:\Windows\SystemApps\SearchHost.exe",
+            "SearchHost.exe",
+            "",
+        ] {
+            assert!(!is_start_image(other), "{other}");
+        }
+    }
+
+    /// Public #3045: the window in front at the first character is the old
+    /// one (Start is still opening), then Start's search comes forward.
+    const OLD: isize = 100;
+    const SEARCH: isize = 300;
+    const START_MENU: isize = 301;
+    const OTHER: isize = 200;
+
+    #[test]
+    fn right_after_a_start_key_start_may_come_forward_while_typing() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let is_start = |w: isize| w == SEARCH || w == START_MENU;
+        let held = Held::default();
+
+        let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok(), "'N' went to the old window");
+        front.set(START_MENU);
+        assert!(w.check(&held).is_ok(), "Start opened");
+        front.set(SEARCH);
+        assert!(w.check(&held).is_ok(), "typing moved Start to its search");
+        assert!(w.check(&held).is_ok());
+
+        // Start in front from the first character: nothing changes.
+        front.set(SEARCH);
+        let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok());
+        assert!(w.check(&held).is_ok());
+    }
+
+    #[test]
+    fn right_after_a_start_key_any_other_window_still_stops_the_line() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let is_start = |w: isize| w == SEARCH || w == START_MENU;
+        let held = Held::default();
+        let watch = || TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+
+        // Another app comes forward instead of Start.
+        front.set(OLD);
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(OTHER);
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+
+        // Start came forward, then another window took its place.
+        front.set(OLD);
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(SEARCH);
+        assert!(w.check(&held).is_ok());
+        front.set(OTHER);
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+
+        // Start closed and the old window came back.
+        front.set(SEARCH);
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(OLD);
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+
+        // Private mode: Start is not the bound app, so keys never go there.
+        let on_target = |w: isize| w == OLD;
+        front.set(OLD);
+        let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &on_target).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok());
+        front.set(SEARCH);
+        assert!(w.check(&held).unwrap_err().contains("no longer in front"));
+
+        // User input still stops it.
+        let input = Cell::new(1u64);
+        let counted = || input.get();
+        front.set(OLD);
+        let mut w = TypingWatch::new(&counted, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok());
+        input.set(2);
+        front.set(SEARCH);
+        assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
+    }
+
+    #[test]
+    fn without_a_start_key_line_start_coming_forward_still_stops_the_line() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let held = Held::default();
+        for start in [SEARCH, START_MENU] {
+            front.set(OLD);
+            let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere);
+            assert!(w.check(&held).is_ok());
+            front.set(start);
+            assert!(w.check(&held).unwrap_err().contains("another window"), "{start}");
+        }
+    }
+
+    /// The whole line through `drive`: "Notepad" typed while Start opens
+    /// after 'No' (the first check takes the old window after 'N'). Right after a Start key every character goes out; without
+    /// one the line stops at the change, as before.
+    #[test]
+    fn typing_through_start_opening_in_drive() {
+        use std::cell::Cell;
+        let run = |after_start: bool| -> (Result<(), String>, usize) {
+            let front = Cell::new(OLD);
+            let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+            let front_now = || front.get();
+            let anywhere = |_: isize| true;
+            let is_start = |w: isize| w == SEARCH;
+            let mut watch = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere);
+            if after_start {
+                watch = watch.after_start_key(&is_start);
+            }
+            let mut held = Held::default();
+            let mut typed = 0;
+            let r = drive(
+                &[PlannedEvent::Unicode { text: "Notepad".into() }],
+                SCREEN,
+                &no_layout,
+                &mut held,
+                &mut |b| {
+                    typed += 1;
+                    if typed == 2 {
+                        front.set(SEARCH); // Start's search comes forward after 'No'
+                    }
+                    b.len()
+                },
+                &mut |_| {},
+                &mut |_, h| watch.check(h),
+            );
+            (r, typed)
+        };
+        let (r, typed) = run(true);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(typed, 7, "N, o, t, e, p, a, d");
+        let (r, typed) = run(false);
+        assert!(r.unwrap_err().starts_with("off_target_window"));
+        assert_eq!(typed, 2, "N and o; the check after o sees Start and stops the rest");
     }
 
     #[test]
@@ -1237,5 +1731,92 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    /// A `press` line the brain accepted and sent on as the model wrote it is
+    /// posted as the key the brain read, with the extended flag that key needs.
+    #[test]
+    fn key_names_the_brain_accepts_are_pressed_as_that_key() {
+        use freefall_client_core::lines::{Line, parse};
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        const EXT: u32 = KEYEVENTF_EXTENDEDKEY;
+        for (name, vk, extended) in [
+            ("pgup", 0x21, EXT),
+            ("page_up", 0x21, EXT),
+            ("pgdn", 0x22, EXT),
+            ("page_down", 0x22, EXT),
+            ("del", 0x2E, EXT),
+            ("bksp", 0x08, 0),
+            ("ret", 0x0D, 0),
+            ("spacebar", 0x20, 0),
+            ("arrowleft", 0x25, EXT),
+            ("arrowup", 0x26, EXT),
+            ("arrowright", 0x27, EXT),
+            ("arrowdown", 0x28, EXT),
+            ("enter", 0x0D, 0),
+            ("esc", 0x1B, 0),
+            ("command", 0x5B, EXT),
+            ("meta", 0x5B, EXT),
+            ("super", 0x5B, EXT),
+            ("win", 0x5B, EXT),
+            ("alt", 0xA4, 0),
+            ("opt", 0xA4, 0),
+            ("ctrl", 0xA2, 0),
+            ("ctl", 0xA2, 0),
+            ("rightctrl", 0xA3, EXT),
+            ("rightalt", 0xA5, EXT),
+            ("rightwin", 0x5C, EXT),
+            ("⌘", 0x5B, EXT),
+            ("⌥", 0xA4, 0),
+            ("⌃", 0xA2, 0),
+            ("⇧", 0xA0, 0),
+            ("↩", 0x0D, 0),
+        ] {
+            let events = plan(&parse(&format!("press {name}")).unwrap(), &map).unwrap();
+            let key = |flags| Record::Key { vk, scan: 0, flags };
+            assert_eq!(
+                records(&events, [0, 0, 1920, 1080]),
+                Ok(vec![key(extended), key(extended | KEYEVENTF_KEYUP)]),
+                "press {name}"
+            );
+        }
+        // Punctuation by name is the same layout key as the character itself.
+        for (name, c) in [
+            ("minus", '-'),
+            ("plus", '+'),
+            ("equal", '='),
+            ("equals", '='),
+            ("comma", ','),
+            ("period", '.'),
+            ("slash", '/'),
+            ("backslash", '\\'),
+            ("semicolon", ';'),
+            ("quote", '\''),
+            ("backtick", '`'),
+            ("grave", '`'),
+        ] {
+            let Line::Press { keys } = parse(&format!("press {name}")).unwrap() else {
+                panic!("press {name}")
+            };
+            assert_eq!(keys.len(), 1, "press {name}");
+            assert_eq!(virtual_key(&keys[0]), Ok(Vk::NeedsLayout(c)), "press {name}");
+        }
+        // A name the brain does not accept is still refused, never typed.
+        for line in [
+            "press nope",
+            "press fn",
+            "press ctrl+nope",
+            "press pgdown",
+            "hold hyper",
+        ] {
+            let events = plan(&parse(line).unwrap(), &map).unwrap();
+            let refused = records(&events, [0, 0, 1920, 1080]).expect_err(line);
+            assert!(refused.contains("unsupported Windows key"), "{line}: {refused}");
+        }
     }
 }
